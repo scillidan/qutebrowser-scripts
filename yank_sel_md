@@ -1,4 +1,16 @@
 #!/usr/bin/env python3
+"""Copy the selected text or a hinted element from qutebrowser as Markdown.
+
+Usage:
+  :spawn --userscript yank_sel_md
+      With a selection: copy it to the clipboard as Markdown.
+      With no selection: enter hint mode, pick an element, copy it as Markdown.
+
+  When called as a command (e.g. :yank_sel_md), a selection is copied with
+  formatting preserved and still converted to Markdown.
+
+Requires `markdownify` or `pandoc` on PATH.
+"""
 import os, re, subprocess, sys, tempfile, time, ctypes
 from ctypes import wintypes
 
