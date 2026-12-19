@@ -11,6 +11,9 @@ IS_WIN = sys.platform == "win32"
 
 
 def target_dir():
+    # qutebrowser sets this for userscripts and honors it for its own config dir
+    if base := os.environ.get("QUTE_CONFIG_DIR"):
+        return Path(base) / "userscripts"
     # qutebrowser on Windows uses AppData\Roaming for config/data (not LocalAppData)
     if IS_WIN:
         base = os.environ.get("APPDATA")
