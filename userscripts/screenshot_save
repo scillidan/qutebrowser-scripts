@@ -1,0 +1,41 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# ///
+"""Save a qutebrowser screenshot with a timestamped filename.
+
+Config (recommended):
+    config.bind(",ss", "spawn --userscript screenshot_save")
+
+Commands:
+    :spawn --userscript screenshot_save
+    :spawn --userscript screenshot_save -o/--output '$HOME/Pictures/qutebrowser'
+
+Notes:
+    Without -o/--output, uses QUTE_DOWNLOAD_DIR. The output directory supports
+    environment variables and is created automatically. Output is named
+    screenshot-<unix-timestamp>.png; captures within the same second overwrite
+    the same file because the qutebrowser command uses --force.
+"""
+
+import argparse
+import os
+import shlex
+import time
+
+parser = argparse.ArgumentParser()
+parser.add_argument("-o", "--output", metavar="DIRECTORY", help="save directory")
+args = parser.parse_args()
+
+download_dir = os.path.expandvars(args.output or os.environ["QUTE_DOWNLOAD_DIR"])
+os.makedirs(download_dir, exist_ok=True)
+filename = os.path.join(download_dir, f"screenshot-{int(time.time())}.png")
+
+message = f"Screenshot saved: {filename}"
+# shortcut: ;; may report success after a screenshot error, upgrade if qutebrowser
+# adds a screenshot completion callback.
+cmd = (
+    f"screenshot --force {shlex.quote(filename)} ;; message-info {shlex.quote(message)}"
+)
+with open(os.environ["QUTE_FIFO"], "a", encoding="utf-8") as fifo:
+    fifo.write(cmd + "\n")

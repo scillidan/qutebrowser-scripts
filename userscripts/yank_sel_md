@@ -1,17 +1,28 @@
-#!/usr/bin/env python3
-"""Copy the selected text or a hinted element from qutebrowser as Markdown.
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["markdownify"]
+# ///
+"""Copy a qutebrowser selection or page element to the clipboard as Markdown.
 
-Usage:
-  :spawn --userscript yank_sel_md
-      With a selection: copy it to the clipboard as Markdown.
-      With no selection: enter hint mode, pick an element, copy it as Markdown.
+Config (recommended):
+    config.bind(",ym", "spawn --userscript yank_sel_md")
 
-  When called as a command (e.g. :yank_sel_md), a selection is copied with
-  formatting preserved and still converted to Markdown.
+Commands:
+    :spawn --userscript yank_sel_md
 
-Requires `markdownify` or `pandoc` on PATH.
+Notes:
+    With a selection, converts it to Markdown; otherwise, prompts for an
+    element with hints. Uses markdownify, with pandoc as a fallback.
 """
-import os, re, subprocess, sys, tempfile, time, ctypes
+
+import ctypes
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
 from ctypes import wintypes
 
 html = os.environ.get("QUTE_SELECTED_HTML", "")
@@ -23,7 +34,7 @@ mode = os.environ.get("QUTE_MODE", "")
 def fifo_msg(kind, msg):
     if fifo:
         with open(fifo, "a", encoding="utf-8") as f:
-            f.write('%s "%s"\n' % (kind, msg.replace('"', "'")))
+            f.write('{} "{}"\n'.format(kind, msg.replace('"', "'")))
 
 
 def win32():
@@ -76,7 +87,9 @@ def win_clipboard(s):
         time.sleep(0.1)
     if not opened:
         kernel32.GlobalFree(h_global)
-        raise ctypes.WinError(ctypes.get_last_error(), "OpenClipboard failed after retries")
+        raise ctypes.WinError(
+            ctypes.get_last_error(), "OpenClipboard failed after retries"
+        )
     try:
         user32.EmptyClipboard()
         if not user32.SetClipboardData(CF_UNICODETEXT, h_global):
@@ -117,7 +130,7 @@ def html_to_md(html_src):
 
 
 def decode_cf_html(b):
-    m = re.search(br"<!--StartFragment-->([\s\S]*?)<!--EndFragment-->", b)
+    m = re.search(rb"<!--StartFragment-->([\s\S]*?)<!--EndFragment-->", b)
     if m:
         return m.group(1).decode("utf-8", "replace")
     return b.decode("utf-8", "replace")
@@ -193,7 +206,9 @@ def rich_mode():
         try:
             r = subprocess.run(
                 ["xclip", "-o", "-selection", "clipboard", "-t", "text/html"],
-                capture_output=True, timeout=5)
+                capture_output=True,
+                timeout=5,
+            )
             if r.returncode == 0 and r.stdout:
                 html_src = r.stdout.decode("utf-8", "replace")
         except Exception:
@@ -207,9 +222,9 @@ def rich_mode():
         sys.exit(0)
     try:
         clip(src)
-        fifo_msg("message-info", "selected markdown copied (%d chars)" % len(src))
+        fifo_msg("message-info", f"selected markdown copied ({len(src)} chars)")
     except Exception as e:
-        fifo_msg("message-error", "yank_sel_md: %s" % e)
+        fifo_msg("message-error", f"yank_sel_md: {e}")
 
 
 if "--rich" in sys.argv:
@@ -222,7 +237,9 @@ if mode == "command":
         set_seq()
         if fifo:
             with open(fifo, "a", encoding="utf-8") as f:
-                f.write("debug-webaction Copy ;; spawn --userscript yank_sel_md --rich\n")
+                f.write(
+                    "debug-webaction Copy ;; spawn --userscript yank_sel_md --rich\n"
+                )
     else:
         # nothing selected yet: let the user pick an element via hints
         if fifo:
@@ -239,6 +256,6 @@ if html:
     src = html_to_md(html)
 try:
     clip(src)
-    fifo_msg("message-info", "selected markdown copied (%d chars)" % len(src))
+    fifo_msg("message-info", f"selected markdown copied ({len(src)} chars)")
 except Exception as e:
-    fifo_msg("message-error", "yank_sel_md: %s" % e)
+    fifo_msg("message-error", f"yank_sel_md: {e}")
