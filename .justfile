@@ -26,3 +26,4 @@ check:
     uvx ruff check .
     uvx ruff format --check .
     python install.py check
+    python -m unittest discover -s tests
