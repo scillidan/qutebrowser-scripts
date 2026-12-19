@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+SCRIPTS = ROOT / "userscripts"
 IS_WIN = sys.platform == "win32"
 
 
@@ -20,7 +21,7 @@ def target_dir():
 
 
 def is_ours(link):
-    """True if `link` (after following symlinks) points into this repo."""
+    """True if `link` points into this repo, including pre-reorganization links."""
     try:
         return link.resolve().is_relative_to(ROOT)
     except OSError:  # broken link
@@ -28,15 +29,11 @@ def is_ours(link):
 
 
 def resolve(name):
-    """Repo file for a given name (also `name.py`), else None."""
+    """Userscript for a given name (also `name.py`), else None."""
     if not name or "/" in name or "\\" in name or name in (".", ".."):
         return None
-    for cand in (ROOT / name, ROOT / f"{name}.py"):
-        if (
-            cand.is_file()
-            and cand.name != "install.py"
-            and cand.resolve().parent == ROOT
-        ):
+    for cand in (SCRIPTS / name, SCRIPTS / f"{name}.py"):
+        if cand.is_file() and cand.resolve().parent == SCRIPTS:
             return cand
     return None
 
@@ -47,14 +44,21 @@ def cmd_path(script):
 
 
 def cmd_content(script):
-    return f'@echo off\npython "%~dp0{script.name}" %*\n'
+    return f'@echo off\nuv run --script "%~dp0{script.name}" %*\n'
 
 
 def write_cmd(src, target):
     cmd = cmd_path(target / src.name)
-    if cmd is None or cmd.exists() or cmd.is_symlink():
+    if cmd is None or cmd.is_symlink():
         return
-    cmd.write_text(cmd_content(src), encoding="ascii")
+    content = cmd_content(src)
+    if cmd.exists():
+        old_content = cmd.read_text(encoding="ascii", errors="ignore")
+        if old_content == content:
+            return
+        if old_content != content.replace("uv run --script ", "python "):
+            return
+    cmd.write_text(content, encoding="ascii")
     print(f"write: {cmd}")
 
 
@@ -63,20 +67,46 @@ def remove_cmd(name, target):
     cmd = cmd_path(target / name)
     if cmd is None or not cmd.is_file() or cmd.is_symlink():
         return
-    if cmd.read_text(encoding="ascii", errors="ignore") == cmd_content(Path(name)):
+    content = cmd.read_text(encoding="ascii", errors="ignore")
+    expected = cmd_content(Path(name))
+    if content in (expected, expected.replace("uv run --script ", "python ")):
         cmd.unlink()
         print(f"remove: {cmd}")
     else:
         print(f"skip (cmd modified): {cmd}")
 
 
+def check_headers():
+    expected = ("#!/usr/bin/env -S uv run --script", "# /// script")
+    errors = []
+    for path in SCRIPTS.iterdir():
+        if not path.is_file() or path.suffix:
+            continue
+        with path.open(encoding="utf-8", errors="ignore") as f:
+            lines = tuple(f.readline().rstrip("\r\n") for _ in range(2))
+        if not lines[0].startswith("#!"):
+            continue
+        if lines != expected:
+            print(
+                f"{path.name}: expected first lines: {expected[0]!r}, {expected[1]!r}"
+            )
+            errors.append(path)
+    return errors
+
+
 def main():
     p = argparse.ArgumentParser(prog="install.py")
     p.add_argument(
-        "action", nargs="?", default="install", choices=("install", "uninstall", "list")
+        "action",
+        nargs="?",
+        default="install",
+        choices=("install", "uninstall", "list", "check"),
     )
     p.add_argument("names", nargs="*", metavar="NAME")
     a = p.parse_args()
+
+    if a.action == "check":
+        sys.exit(bool(check_headers()))
 
     files = []
     for name in dict.fromkeys(a.names):
@@ -123,7 +153,7 @@ def main():
     if not target.is_dir():
         print(f"uninstall: target dir does not exist: {target}")
         return
-    # explicit names: just those entries; no names: every link of ours (plus their shims)
+    # Explicit names select those entries; no names select all our links and shims.
     if files:
         entries = [target / s.name for s in files]
     else:
