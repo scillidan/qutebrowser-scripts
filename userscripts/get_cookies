@@ -1,0 +1,405 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["cryptography", "websocket-client"]
+# ///
+"""Export qutebrowser cookies as Netscape text, JSON, or a Cookie header.
+
+Config (recommended):
+    c.qt.args = ["remote-debugging-port=9222"]
+    config.bind(",gc", "spawn --userscript get_cookies --port 9222 --format json")
+
+Commands:
+    :spawn --userscript get_cookies [--all] [--domain DOMAIN]
+        [--format netscape|json|header] [--stdout] [--clipboard]
+        [--port [PORT]] [--cdp] [-o FILE]
+
+Notes:
+    By default, exports cookies related to the current page's host; --all
+    exports every cookie. Files go to QUTE_DOWNLOAD_DIR unless -o is given.
+    --port reads the running browser over CDP; without it, the local cookie
+    database is used and content.cookies.store must be True. Exported cookies
+    are login credentials and must be protected.
+"""
+
+import argparse
+import contextlib
+import json
+import os
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+DATA = Path(os.environ.get("QUTE_DATA_DIR", "~/.local/share/qutebrowser")).expanduser()
+DB_PATHS = [
+    DATA / "webengine" / "Cookies",
+    DATA / "webengine" / "Default" / "Cookies",
+    DATA / "QtWebEngine" / "Default" / "Cookies",
+]
+DL_DIR = Path(os.environ.get("QUTE_DOWNLOAD_DIR", "~/Downloads")).expanduser()
+FIFO = os.environ.get("QUTE_FIFO")
+PAGE_URL = os.environ.get("QUTE_URL", "")
+DEFAULT_PORT = "9222"
+
+# Chromium timestamps: microseconds since 1601-01-01 (Unix epoch offset in seconds).
+EPOCH_DIFF = 11644473600
+BANNER = "# Netscape HTTP Cookie File\n# https://curl.se/docs/http-cookies.html\n"
+
+
+def qcmd(cmd):
+    if FIFO:
+        with open(FIFO, "a") as f:
+            f.write(cmd + "\n")
+
+
+def notify(msg, level="info"):
+    qcmd("message-" + level + " " + shlex.quote("cookies: " + msg))
+
+
+def find_db():
+    return next((p for p in DB_PATHS if p.is_file()), None)
+
+
+def snapshot(db):
+    # Copy the live DB and its WAL so reads never lock or corrupt the browser's file.
+    td = Path(tempfile.mkdtemp(prefix="qute-cookies-"))
+    dst = td / "Cookies"
+    try:
+        shutil.copy2(db, dst)
+    except PermissionError:
+        shutil.rmtree(td, ignore_errors=True)
+        if sys.platform == "win32":
+            raise PermissionError(
+                "cookie database is locked by qutebrowser; use --port 9222 "
+                "or close qutebrowser before running get-cookies"
+            ) from None
+        raise
+    for suffix in ("-wal", "-shm", "-journal"):
+        side = Path(str(db) + suffix)
+        if side.is_file():
+            with contextlib.suppress(PermissionError):
+                shutil.copy2(side, Path(str(dst) + suffix))
+    return td, dst
+
+
+def decrypt_v10(blob):
+    # Linux Chromium without a keyring encrypts with a fixed PBKDF2 key.
+    if not blob or not blob.startswith(b"v10"):
+        return None
+    try:
+        import hashlib
+
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        key = hashlib.pbkdf2_hmac("sha1", b"peanuts", b"saltysalt", 1, dklen=16)
+        dec = Cipher(algorithms.AES(key), modes.CBC(b" " * 16)).decryptor()
+        raw = dec.update(blob[3:]) + dec.finalize()
+        pad = raw[-1]
+        if 1 <= pad <= 16 and raw[-pad:] == bytes([pad]) * pad:
+            return raw[:-pad].decode("utf-8", "replace")
+    except Exception:
+        pass
+    return None
+
+
+def read_cookies(db):
+    try:
+        td, snap = snapshot(db)
+    except PermissionError as e:
+        notify(str(e), "error")
+        return [], 0, 0
+    try:
+        con = sqlite3.connect(
+            "file:" + urllib.parse.quote(str(snap)) + "?mode=ro", uri=True
+        )
+        con.row_factory = sqlite3.Row
+        cols = {r[1] for r in con.execute("PRAGMA table_info(cookies)")}
+        fields = [
+            "host_key",
+            "name",
+            "value",
+            "path",
+            "expires_utc",
+            "is_secure",
+            "is_httponly",
+            "samesite",
+            "encrypted_value",
+            "partition_key",
+            "is_partitioned",
+        ]
+        select = ", ".join(c for c in fields if c in cols)
+        rows = [dict(r) for r in con.execute("SELECT " + select + " FROM cookies")]
+        con.close()
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+    out, encrypted, partitioned = [], 0, 0
+    for r in rows:
+        if r.get("is_partitioned") or r.get("partition_key"):
+            partitioned += 1  # CHIPS cookies have no Netscape representation
+            continue
+        value = r.get("value") or ""
+        if not value:
+            value = decrypt_v10(r.get("encrypted_value") or b"")
+            if value is None:
+                encrypted += 1
+                continue
+        exp = r.get("expires_utc") or 0
+        out.append(
+            {
+                "domain": r["host_key"],
+                "name": r["name"],
+                "value": value,
+                "path": r.get("path") or "/",
+                "secure": bool(r.get("is_secure")),
+                "httpOnly": bool(r.get("is_httponly")),
+                "session": exp == 0,
+                "expirationDate": 0 if exp == 0 else int(exp / 1_000_000 - EPOCH_DIFF),
+                "hostOnly": not r["host_key"].startswith("."),
+                "sameSite": {0: "no_restriction", 1: "lax", 2: "strict"}.get(
+                    r.get("samesite"), "unspecified"
+                ),
+            }
+        )
+    return out, encrypted, partitioned
+
+
+def read_cookies_cdp(port):
+    """Read all cookies from a running qutebrowser via its CDP debugging port."""
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with urllib.request.urlopen(base + "/json/list", timeout=3) as resp:
+            pages = json.loads(resp.read())
+    except OSError as e:
+        notify(
+            f"cannot reach CDP at {base} ({e}); add "
+            'c.qt.args = ["remote-debugging-port=9222"] to config.py and restart',
+            "error",
+        )
+        return [], 0
+    if not pages:
+        notify("no CDP page targets found", "warning")
+        return [], 0
+
+    try:
+        from websocket import create_connection
+    except ImportError:
+        notify("websocket-client is required for --port", "error")
+        return [], 0
+
+    ws = create_connection(pages[0]["webSocketDebuggerUrl"], timeout=10)
+    try:
+        ws.send(json.dumps({"id": 1, "method": "Network.getAllCookies"}))
+        while True:
+            msg = json.loads(ws.recv())
+            if msg.get("id") == 1:
+                break
+    finally:
+        ws.close()
+
+    raw = msg.get("result", {}).get("cookies")
+    if raw is None:
+        notify(str(msg.get("error", "CDP getAllCookies failed")), "error")
+        return [], 0
+
+    out = []
+    for c in raw:
+        if c.get("partitionKey") or c.get("partitionKeyOpaque"):
+            continue
+        expires = c.get("expires", -1)
+        out.append(
+            {
+                "domain": c["domain"],
+                "name": c["name"],
+                "value": c["value"],
+                "path": c.get("path") or "/",
+                "secure": bool(c.get("secure")),
+                "httpOnly": bool(c.get("httpOnly")),
+                "session": bool(c.get("session")),
+                "expirationDate": 0 if expires < 0 else int(expires),
+                "hostOnly": not c["domain"].startswith("."),
+                "sameSite": (c.get("sameSite") or "unspecified").lower(),
+            }
+        )
+    return out, 0
+
+
+def filter_domain(cookies, domain):
+    if domain == "*":
+        return cookies
+    d = domain.lstrip(".").lower()
+    return [
+        c
+        for c in cookies
+        if (h := c["domain"].lstrip(".").lower()) == d
+        or h.endswith("." + d)
+        or d.endswith("." + h)
+    ]
+
+
+def to_netscape(cookies):
+    lines = [BANNER.rstrip("\n")]
+    skipped = 0
+    for c in sorted(cookies, key=lambda x: (x["domain"], x["path"], x["name"])):
+        if any(ch in c["value"] for ch in "\t\n\r"):
+            skipped += 1  # tabs/newlines would break the 7-field format
+            continue
+        lines.append(
+            "\t".join(
+                [
+                    ("#HttpOnly_" if c["httpOnly"] else "") + c["domain"],
+                    "FALSE" if c["hostOnly"] else "TRUE",
+                    c["path"],
+                    "TRUE" if c["secure"] else "FALSE",
+                    "0" if c["session"] else str(c["expirationDate"]),
+                    c["name"],
+                    c["value"],
+                ]
+            )
+        )
+    return "\n".join(lines) + "\n", skipped
+
+
+def to_json(cookies):
+    return (
+        json.dumps(
+            [dict(c, storeId="0") for c in cookies], indent=2, ensure_ascii=False
+        )
+        + "\n"
+    )
+
+
+def to_header(cookies):
+    return "Cookie: " + "; ".join(c["name"] + "=" + c["value"] for c in cookies) + "\n"
+
+
+def copy_to_clipboard(text):
+    if sys.platform == "win32":
+        ps = '$v = [Console]::In.ReadToEnd().TrimEnd("`r`n"); Set-Clipboard -Value $v'
+        try:
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps],
+                input=text,
+                text=True,
+                check=True,
+                timeout=10,
+            )
+            return True
+        except (FileNotFoundError, subprocess.SubprocessError):
+            return False
+    for cmd in (
+        ["wl-copy"],
+        ["xclip", "-selection", "clipboard"],
+        ["xsel", "--clipboard", "--input"],
+    ):
+        try:
+            subprocess.run(cmd, input=text, text=True, check=True, timeout=5)
+            return True
+        except (FileNotFoundError, subprocess.SubprocessError):
+            continue
+    return False
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--all", action="store_true", help="export all cookies")
+    ap.add_argument("--domain", help="filter by domain (default: current page host)")
+    ap.add_argument(
+        "--format", choices=["netscape", "json", "header"], default="netscape"
+    )
+    ap.add_argument("--stdout", action="store_true", help="write result to stdout")
+    ap.add_argument("--clipboard", action="store_true", help="clipboard only, no file")
+    ap.add_argument(
+        "--port",
+        nargs="?",
+        const=DEFAULT_PORT,
+        metavar="PORT",
+        help="read from a running qutebrowser over CDP (default port 9222)",
+    )
+    ap.add_argument("--cdp", action="store_true", help="alias for --port")
+    ap.add_argument(
+        "-o",
+        "--output",
+        metavar="FILE",
+        help="file path or name; relative paths go to the download dir",
+    )
+    args = ap.parse_args()
+
+    encrypted = partitioned = 0
+    if args.cdp or args.port:
+        cookies, encrypted = read_cookies_cdp(args.port or DEFAULT_PORT)
+    else:
+        db = find_db()
+        if not db:
+            notify(
+                "cookie database not found; check :version and content.cookies.store",
+                "warning",
+            )
+            return 1
+        cookies, encrypted, partitioned = read_cookies(db)
+        if not cookies and not encrypted and not partitioned:
+            return 1  # DB was unreadable; the error was already sent to qutebrowser
+
+    host = urllib.parse.urlparse(PAGE_URL).hostname or ""
+    domain = "*" if args.all else (args.domain or host or "*")
+    cookies = filter_domain(cookies, domain)
+    if not cookies:
+        notify("no cookies for " + domain, "warning")
+        return 1
+
+    result = {
+        "netscape": to_netscape,
+        "json": to_json,
+        "header": to_header,
+    }[args.format](cookies)
+    text, skipped = result if isinstance(result, tuple) else (result, 0)
+    if skipped:
+        notify(
+            str(skipped) + " cookies skipped (value contains tab/newline)", "warning"
+        )
+    if encrypted:
+        notify(str(encrypted) + " encrypted cookies skipped", "warning")
+    if partitioned:
+        notify(str(partitioned) + " partitioned cookies skipped", "warning")
+
+    if args.stdout:
+        sys.stdout.write(text)
+        return 0
+
+    if args.clipboard:
+        if copy_to_clipboard(text):
+            notify("copied " + str(len(cookies)) + " cookies to clipboard")
+        else:
+            notify("no clipboard tool available", "warning")
+        return 0
+
+    DL_DIR.mkdir(parents=True, exist_ok=True)
+    tag = "all" if domain == "*" else domain.replace("*", "_").replace("/", "_")
+    ext = "json" if args.format == "json" else "txt"
+    if args.output:
+        path = Path(args.output).expanduser()
+        if not path.is_absolute():
+            path = DL_DIR / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.suffix:
+            path = path.with_suffix("." + ext)
+    else:
+        path = DL_DIR / (
+            "cookies-" + tag + "-" + time.strftime("%Y%m%d-%H%M%S") + "." + ext
+        )
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    notify("exported " + str(len(cookies)) + " cookies to " + path.name)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
