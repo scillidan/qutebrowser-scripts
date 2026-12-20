@@ -5,11 +5,11 @@
 """Save a qutebrowser screenshot with a timestamped filename.
 
 Config (recommended):
-    config.bind(",ss", "spawn --userscript screenshot_save")
+    config.bind(",ss", "spawn --userscript screenshot")
 
 Commands:
-    :spawn --userscript screenshot_save
-    :spawn --userscript screenshot_save -o/--output '$HOME/Pictures/qutebrowser'
+    :spawn --userscript screenshot
+    :spawn --userscript screenshot -o/--output '$HOME/Pictures/qutebrowser'
 
 Notes:
     Without -o/--output, uses QUTE_DOWNLOAD_DIR. The output directory supports
