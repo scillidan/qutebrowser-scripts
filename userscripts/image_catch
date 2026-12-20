@@ -1,0 +1,1696 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["websocket-client>=1.8,<2", "Pillow>=10"]
+# ///
+# Embedded browser JavaScript and HTML retain their original line breaks.
+# ruff: noqa: E501
+"""Discover and batch-download images from the current qutebrowser page.
+
+Config (recommended):
+    c.qt.args.append("remote-debugging-port=9222")
+    config.bind(",ic", "spawn --userscript image_catch --webui")
+
+Commands:
+    :spawn --userscript image_catch --webui
+    :spawn --userscript image_catch --webui --save-dir '$HOME/Pictures/qutebrowser'
+
+Notes:
+    --webui starts a loopback-only local server and opens the native, embedded
+    WebUI in a new tab. Without it, the script prints CLI help instead. The
+    service stops jobs and exits after all WebUI tabs have been closed for 90
+    seconds; normal tab-close commands need no special guard.
+    Downloads use QUTE_DOWNLOAD_DIR unless --save-dir is given, falling back
+    to ~/Downloads. Paths expand environment variables and ~. QUTE_CDP_PORT
+    overrides CDP port 9222; IMAGE_CATCH_STATE_DIR overrides the state
+    directory. On Windows install.py creates the .cmd shim.
+    Only download or reuse images you are authorized to use. Never expose the
+    CDP endpoint to a network.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import html
+import io
+import json
+import mimetypes
+import os
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
+from datetime import datetime
+from html.parser import HTMLParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+APP = "image_catch"
+VERSION = "1.0.0"
+CDP_PORT = int(
+    os.environ.get("QUTE_CDP_PORT", os.environ.get("MEDIA_CATCH_CDP_PORT", "9222"))
+)
+MAX_BODY = 40 * 1024 * 1024
+MAX_HTML = 16 * 1024 * 1024
+MAX_IMAGE = 200 * 1024 * 1024
+MAX_PREVIEW = 40 * 1024 * 1024
+PROBE_BYTES = 512 * 1024
+TAB_TIMEOUT = 90.0
+IMAGE_EXTENSIONS = {
+    ".jpg": "jpg",
+    ".jpeg": "jpg",
+    ".jpe": "jpg",
+    ".png": "png",
+    ".gif": "gif",
+    ".webp": "webp",
+    ".avif": "avif",
+    ".bmp": "bmp",
+    ".tif": "tiff",
+    ".tiff": "tiff",
+    ".svg": "svg",
+    ".ico": "ico",
+}
+MIME_TYPES = {
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/gif": "gif",
+    "image/webp": "webp",
+    "image/avif": "avif",
+    "image/bmp": "bmp",
+    "image/tiff": "tiff",
+    "image/svg+xml": "svg",
+    "image/x-icon": "ico",
+    "image/vnd.microsoft.icon": "ico",
+}
+EXTENSIONS = {
+    "jpg": ".jpg",
+    "png": ".png",
+    "gif": ".gif",
+    "webp": ".webp",
+    "avif": ".avif",
+    "bmp": ".bmp",
+    "tiff": ".tiff",
+    "svg": ".svg",
+    "ico": ".ico",
+}
+ALLOWED_HEADERS = {
+    "accept",
+    "accept-language",
+    "authorization",
+    "cookie",
+    "origin",
+    "referer",
+    "user-agent",
+}
+LOCAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+PATH_LOCK = threading.Lock()
+KNOWN_IMAGE_SOURCES = {
+    "dom",
+    "performance-img",
+    "cdp-image",
+    "css-background",
+    "html",
+    "html-srcset",
+    "srcset",
+    "lazy-attribute",
+    "lazy-srcset",
+    "picture-srcset",
+    "svg-image",
+    "meta",
+    "link",
+    "manual",
+    "inline-css",
+}
+
+
+def log(*args: Any) -> None:
+    if os.environ.get("IMAGE_CATCH_DEBUG"):
+        print(
+            f"[{APP} {time.strftime('%H:%M:%S')}]", *args, file=sys.stderr, flush=True
+        )
+
+
+def json_bytes(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def read_limited(path: str | None) -> str:
+    if not path:
+        return ""
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(MAX_HTML).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def normalize_url(value: str, base: str = "") -> str:
+    value = html.unescape(value.strip().strip("\"'")).replace("\\/", "/")
+    value = re.sub(r"\\u0026", "&", value, flags=re.I)
+    if value.startswith("//"):
+        value = "https:" + value
+    if base and not value.startswith(("http://", "https://", "data:")):
+        value = urllib.parse.urljoin(base, value)
+    return value
+
+
+def is_image_url(url: str) -> bool:
+    if url.startswith("data:image/"):
+        return True
+    if not url.startswith(("http://", "https://")):
+        return False
+    path = urllib.parse.unquote(urllib.parse.urlsplit(url).path).lower()
+    return Path(path).suffix in IMAGE_EXTENSIONS
+
+
+def image_type(url: str, mime: str = "") -> str:
+    mime = mime.lower().split(";", 1)[0].strip()
+    if mime in MIME_TYPES:
+        return MIME_TYPES[mime]
+    if url.startswith("data:image/"):
+        match = re.match(r"data:(image/[^;,]+)", url, re.I)
+        if match and match.group(1).lower() in MIME_TYPES:
+            return MIME_TYPES[match.group(1).lower()]
+    path = urllib.parse.unquote(urllib.parse.urlsplit(url).path).lower()
+    return IMAGE_EXTENSIONS.get(Path(path).suffix, "image")
+
+
+def clean_headers(headers: dict[str, Any] | None) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for key, value in (headers or {}).items():
+        if str(key).lower() in ALLOWED_HEADERS and value is not None:
+            safe = str(value).replace("\r", " ").replace("\n", " ").strip()
+            if safe:
+                result[str(key).lower()] = safe[:32000]
+    return result
+
+
+def safe_name(value: str, fallback: str = "image") -> str:
+    value = html.unescape(value or "")
+    value = re.sub(r"[\x00-\x1f<>:\"/\\|?*]+", "_", value)
+    value = re.sub(r"\s+", " ", value).strip(" ._")
+    if not value:
+        value = fallback
+    if value.upper().split(".")[0] in {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }:
+        value = "_" + value
+    return value[:100].rstrip(" .") or fallback
+
+
+def same_page(a: str, b: str) -> bool:
+    def norm(url: str) -> str:
+        url = urllib.parse.urldefrag(url)[0]
+        parts = urllib.parse.urlsplit(url)
+        return urllib.parse.urlunsplit(
+            (
+                parts.scheme.lower(),
+                parts.netloc.lower(),
+                parts.path or "/",
+                parts.query,
+                "",
+            )
+        )
+
+    return bool(a and b and norm(a) == norm(b))
+
+
+def image_id(url: str) -> str:
+    return hashlib.sha256(url.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+@dataclass
+class ImageItem:
+    url: str
+    source: str
+    page_url: str
+    id: str = ""
+    width: int = 0
+    height: int = 0
+    display_width: int = 0
+    display_height: int = 0
+    size: int = 0
+    mime: str = ""
+    alt: str = ""
+    position: float = 1e30
+    sources: list[str] = field(default_factory=list)
+    headers: dict[str, str] = field(default_factory=dict)
+    error: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.id:
+            self.id = image_id(self.url)
+        if self.source and self.source not in self.sources:
+            self.sources.append(self.source)
+
+    @property
+    def kind(self) -> str:
+        return image_type(self.url, self.mime)
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "url": self.url,
+            "kind": self.kind,
+            "width": self.width,
+            "height": self.height,
+            "display_width": self.display_width,
+            "display_height": self.display_height,
+            "size": self.size,
+            "alt": self.alt,
+            "position": self.position,
+            "sources": self.sources,
+            "error": self.error,
+        }
+
+
+@dataclass
+class Context:
+    page_url: str
+    current_url: str
+    title: str
+    download_dir: str
+    user_agent: str = ""
+    hint_url: str = ""
+    id: str = secrets.token_hex(8)
+    created: float = field(default_factory=time.time)
+    images: dict[str, ImageItem] = field(default_factory=dict)
+    probe_running: bool = False
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "page_url": self.page_url,
+            "title": self.title,
+            "download_dir": self.download_dir,
+            "probe_running": self.probe_running,
+        }
+
+
+@dataclass
+class Job:
+    context_id: str
+    total: int
+    mode: str
+    convert: str
+    folder: str
+    id: str = secrets.token_hex(6)
+    status: str = "queued"
+    completed: int = 0
+    failed: int = 0
+    path: str = ""
+    errors: list[str] = field(default_factory=list)
+    created: float = field(default_factory=time.time)
+    finished: float = 0
+    stop_event: threading.Event = field(default_factory=threading.Event)
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "status": self.status,
+            "completed": self.completed,
+            "failed": self.failed,
+            "total": self.total,
+            "mode": self.mode,
+            "convert": self.convert,
+            "path": self.path,
+            "errors": self.errors[-10:],
+            "created": self.created,
+            "finished": self.finished,
+        }
+
+
+class Store:
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.contexts: dict[str, Context] = {}
+        self.jobs: dict[str, Job] = {}
+
+    def add_context(self, context: Context) -> None:
+        with self.lock:
+            self.contexts[context.id] = context
+            while len(self.contexts) > 30:
+                oldest = min(self.contexts.values(), key=lambda item: item.created)
+                if any(
+                    job.context_id == oldest.id and job.status in {"queued", "running"}
+                    for job in self.jobs.values()
+                ):
+                    break
+                del self.contexts[oldest.id]
+
+    def context(self, context_id: str) -> Context:
+        with self.lock:
+            if context_id not in self.contexts:
+                raise ValueError(
+                    "Page session not found; rerun the userscript on the original page"
+                )
+            return self.contexts[context_id]
+
+    def add(
+        self,
+        context: Context,
+        url: str,
+        *,
+        source: str = "html",
+        mime: str = "",
+        headers: dict[str, str] | None = None,
+        width: int = 0,
+        height: int = 0,
+        display_width: int = 0,
+        display_height: int = 0,
+        size: int = 0,
+        alt: str = "",
+        position: float = 1e30,
+        page_url: str = "",
+    ) -> ImageItem | None:
+        url = normalize_url(url, page_url or context.page_url)
+        if (
+            not is_image_url(url)
+            and not mime.lower().startswith("image/")
+            and source not in KNOWN_IMAGE_SOURCES
+        ):
+            return None
+        if (
+            not url.startswith(("http://", "https://", "data:image/"))
+            or len(url) > 8 * 1024 * 1024
+        ):
+            return None
+        item = ImageItem(
+            url=url,
+            source=source,
+            page_url=page_url or context.page_url,
+            width=int(width or 0),
+            height=int(height or 0),
+            display_width=int(display_width or 0),
+            display_height=int(display_height or 0),
+            size=int(size or 0),
+            mime=mime,
+            alt=str(alt or "")[:300],
+            position=float(position),
+            headers=clean_headers(headers),
+        )
+        with self.lock:
+            old = context.images.get(item.id)
+            if old:
+                old.width = max(old.width, item.width)
+                old.height = max(old.height, item.height)
+                old.display_width = max(old.display_width, item.display_width)
+                old.display_height = max(old.display_height, item.display_height)
+                old.size = max(old.size, item.size)
+                old.position = min(old.position, item.position)
+                old.mime = old.mime or item.mime
+                old.alt = old.alt or item.alt
+                old.headers.update(item.headers)
+                for name in item.sources:
+                    if name not in old.sources:
+                        old.sources.append(name)
+                return old
+            if len(context.images) >= 3000:
+                return None
+            context.images[item.id] = item
+            return item
+
+    def get(self, context: Context, item_id: str) -> ImageItem:
+        with self.lock:
+            if item_id not in context.images:
+                raise ValueError("Image not found; scan again")
+            return context.images[item_id]
+
+
+class ImageHTMLParser(HTMLParser):
+    def __init__(self, store: Store, context: Context) -> None:
+        super().__init__(convert_charrefs=True)
+        self.store = store
+        self.context = context
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
+        if tag in {"img", "source", "image", "input", "link", "meta", "a"}:
+            for key in (
+                "src",
+                "href",
+                "content",
+                "data-src",
+                "data-original",
+                "data-lazy-src",
+                "data-actualsrc",
+                "data-url",
+            ):
+                value = values.get(key)
+                if not value:
+                    continue
+                known = (
+                    tag in {"img", "source", "image"}
+                    or key.startswith("data-")
+                    or is_image_url(normalize_url(value, self.context.page_url))
+                )
+                if known:
+                    self.store.add(self.context, value, source="html")
+            for key in ("srcset", "data-srcset", "data-lazy-srcset"):
+                for part in (values.get(key) or "").split(","):
+                    value = part.strip().split()[0] if part.strip() else ""
+                    if value:
+                        self.store.add(self.context, value, source="html-srcset")
+        for value in attrs:
+            if value[0] == "style" and value[1]:
+                for match in re.findall(r"url\(\s*['\"]?([^)'\"]+)", value[1], re.I):
+                    self.store.add(self.context, match, source="inline-css")
+
+
+def scan_html(store: Store, context: Context, text: str) -> None:
+    if not text:
+        return
+    parser = ImageHTMLParser(store, context)
+    with suppress(Exception):
+        parser.feed(text)
+    for match in re.findall(r"url\(\s*['\"]?([^)'\"]+)", text, re.I):
+        store.add(context, match, source="css")
+    decoded = normalize_url(text)
+    for match in re.findall(r"https?://[^\s<>\"'\x00-\x20]{5,}", decoded, re.I):
+        if is_image_url(match.rstrip("),.;]}")):
+            store.add(context, match.rstrip("),.;]}"), source="html")
+
+
+DOM_SCAN_JS = r"""
+(() => {
+  const output = [];
+  const add = (raw, el, source, naturalWidth = 0, naturalHeight = 0) => {
+    if (!raw || typeof raw !== 'string') return;
+    raw = raw.trim();
+    if (!raw || raw.startsWith('blob:') || raw.startsWith('javascript:')) return;
+    let url;
+    try { url = raw.startsWith('data:image/') ? raw : new URL(raw, el && el.baseURI || location.href).href; }
+    catch (_) { return; }
+    if (!/^https?:/.test(url) && !/^data:image\//.test(url)) return;
+    if (url.length > 8000000) return;
+    let rect = {top: 0, left: 0, width: 0, height: 0};
+    try { if (el && el.getBoundingClientRect) rect = el.getBoundingClientRect(); } catch (_) {}
+    output.push({url, source, naturalWidth: naturalWidth || 0,
+      naturalHeight: naturalHeight || 0,
+      displayWidth: Math.round(rect.width || 0), displayHeight: Math.round(rect.height || 0),
+      alt: String(el && (el.alt || el.getAttribute && el.getAttribute('aria-label')) || '').slice(0, 300),
+      position: Math.max(0, rect.top + scrollY)});
+  };
+  const srcset = (value, el, source) => {
+    if (!value) return;
+    for (const part of value.split(',')) {
+      const bits = part.trim().split(/\s+/);
+      if (bits[0]) add(bits[0], el, source);
+    }
+  };
+  const elements = [];
+  const walk = root => {
+    for (const el of root.querySelectorAll('*')) {
+      if (elements.length >= 30000) break;
+      elements.push(el);
+      if (el.shadowRoot) walk(el.shadowRoot);
+      if (elements.length >= 30000) return;
+    }
+  };
+  walk(document);
+  for (let elementIndex = 0; elementIndex < elements.length; elementIndex++) {
+    const el = elements[elementIndex];
+    const tag = el.localName;
+    if (tag === 'img' || tag === 'input' && el.type === 'image') {
+      add(el.currentSrc || el.src, el, 'dom', el.naturalWidth || 0, el.naturalHeight || 0);
+      add(el.src, el, 'dom');
+      srcset(el.srcset, el, 'srcset');
+      for (const name of ['data-src','data-original','data-lazy-src','data-actualsrc','data-url','data-image','data-large_image','data-full','data-zoom-image'])
+        add(el.getAttribute(name), el, 'lazy-attribute');
+      for (const name of ['data-srcset','data-lazy-srcset']) srcset(el.getAttribute(name), el, 'lazy-srcset');
+    } else if (tag === 'source') {
+      srcset(el.srcset || el.getAttribute('data-srcset'), el, 'picture-srcset');
+    } else if (tag === 'image') {
+      add(el.href && el.href.baseVal || el.getAttribute('xlink:href'), el, 'svg-image');
+    } else if (tag === 'meta') {
+      const key = (el.getAttribute('property') || el.getAttribute('name') || '').toLowerCase();
+      if (['og:image','og:image:url','og:image:secure_url','twitter:image','twitter:image:src'].includes(key))
+        add(el.content, el, 'meta');
+    } else if (tag === 'a') {
+      const href = el.href || '';
+      if (/\.(jpe?g|png|gif|webp|avif|bmp|tiff?|svg|ico)(?:$|[?#])/i.test(href)) add(href, el, 'linked-image');
+    } else if (tag === 'link') {
+      if ((el.rel || '').toLowerCase().includes('image')) add(el.href, el, 'link');
+    }
+    if (elementIndex < 15000) {
+      let style;
+      try { style = getComputedStyle(el); } catch (_) { continue; }
+      for (const property of ['backgroundImage', 'borderImageSource', 'listStyleImage']) {
+        const value = style[property] || '';
+        for (const match of value.matchAll(/url\(\s*(['"]?)(.*?)\1\s*\)/g)) add(match[2], el, 'css-background');
+      }
+    }
+  }
+  for (const entry of performance.getEntriesByType('resource')) {
+    if (entry.initiatorType === 'img') add(entry.name, null, 'performance-img');
+    else if (/\.(jpe?g|png|gif|webp|avif|bmp|tiff?|svg|ico)(?:$|[?#])/i.test(entry.name))
+      add(entry.name, null, 'performance');
+  }
+  return {images: output, ua: navigator.userAgent, title: document.title};
+})()
+"""
+
+
+SCROLL_JS = r"""
+(async () => {
+  const original = {x: scrollX, y: scrollY};
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const style = document.createElement('style');
+  style.textContent = 'html{scroll-behavior:auto!important}';
+  document.documentElement.appendChild(style);
+  try {
+    const step = Math.max(400, Math.floor(innerHeight * 0.8));
+    let y = 0;
+    for (let i = 0; i < 60; i++) {
+      const height = Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0);
+      if (y >= height - innerHeight - 4) break;
+      y = Math.min(height, y + step);
+      scrollTo(0, y);
+      await sleep(120);
+    }
+    scrollTo(0, Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0));
+    await sleep(400);
+  } finally {
+    scrollTo(original.x, original.y);
+    style.remove();
+    await sleep(200);
+  }
+  return true;
+})()
+"""
+
+
+class CDPError(RuntimeError):
+    pass
+
+
+class CDPClient:
+    def __init__(self, ws_url: str, on_event: Callable[[dict[str, Any]], None]) -> None:
+        try:
+            import websocket
+        except ImportError as exc:
+            raise CDPError(
+                "websocket-client is missing; launch with uv run --script"
+            ) from exc
+        self.on_event = on_event
+        self.next_id = 0
+        try:
+            self.ws = websocket.create_connection(
+                ws_url, timeout=0.25, suppress_origin=True
+            )
+        except Exception as exc:
+            raise CDPError(f"Could not connect to the CDP WebSocket: {exc}") from exc
+
+    def call(
+        self, method: str, params: dict[str, Any] | None = None, timeout: float = 30
+    ) -> dict[str, Any]:
+        self.next_id += 1
+        call_id = self.next_id
+        self.ws.send(
+            json.dumps({"id": call_id, "method": method, "params": params or {}})
+        )
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                message = json.loads(self.ws.recv())
+            except Exception as exc:
+                if exc.__class__.__name__ == "WebSocketTimeoutException":
+                    continue
+                raise CDPError(f"CDP receive failed: {exc}") from exc
+            if message.get("id") == call_id:
+                if "error" in message:
+                    raise CDPError(str(message["error"]))
+                return message.get("result", {})
+            if "method" in message:
+                self.on_event(message)
+        raise CDPError(f"CDP call timed out: {method}")
+
+    def evaluate(
+        self, expression: str, await_promise: bool = False, timeout: float = 40
+    ) -> Any:
+        result = self.call(
+            "Runtime.evaluate",
+            {
+                "expression": expression,
+                "returnByValue": True,
+                "awaitPromise": await_promise,
+                "userGesture": True,
+            },
+            timeout,
+        )
+        if result.get("exceptionDetails"):
+            details = result["exceptionDetails"]
+            raise CDPError(
+                details.get("exception", {}).get(
+                    "description", details.get("text", "JavaScript execution failed")
+                )
+            )
+        return result.get("result", {}).get("value")
+
+    def pump(self, seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            try:
+                message = json.loads(self.ws.recv())
+                if "method" in message:
+                    self.on_event(message)
+            except Exception as exc:
+                if exc.__class__.__name__ == "WebSocketTimeoutException":
+                    continue
+                raise CDPError(f"CDP listener failed: {exc}") from exc
+
+    def close(self) -> None:
+        with suppress(Exception):
+            self.ws.close()
+
+
+def cdp_targets() -> list[dict[str, Any]]:
+    with LOCAL_HTTP.open(
+        f"http://127.0.0.1:{CDP_PORT}/json/list", timeout=3
+    ) as response:
+        targets = json.loads(response.read().decode("utf-8"))
+    return [
+        item
+        for item in targets
+        if item.get("type") == "page" and item.get("webSocketDebuggerUrl")
+    ]
+
+
+def select_target(
+    targets: list[dict[str, Any]], context: Context
+) -> dict[str, Any] | None:
+    for wanted in (context.page_url, context.current_url, context.hint_url):
+        if wanted:
+            exact = [
+                target for target in targets if same_page(target.get("url", ""), wanted)
+            ]
+            if len(exact) == 1:
+                return exact[0]
+    titled = [
+        target
+        for target in targets
+        if context.title and target.get("title") == context.title
+    ]
+    return titled[0] if len(titled) == 1 else None
+
+
+def scan_cdp(
+    store: Store, context: Context, reload_page: bool, scroll_page: bool, wait: float
+) -> dict[str, Any]:
+    try:
+        target = select_target(cdp_targets(), context)
+    except Exception as exc:
+        return {"ok": False, "error": f"CDP is unavailable: {exc}"}
+    if not target:
+        return {
+            "ok": False,
+            "error": "CDP is enabled, but the original tab was not found; keep the target page open",
+        }
+    requests: dict[str, dict[str, Any]] = {}
+    extra: dict[str, dict[str, str]] = {}
+
+    def headers_for(request_id: str) -> dict[str, str]:
+        request = requests.get(request_id, {}).get("request", {})
+        merged = clean_headers(request.get("headers"))
+        merged.update(extra.get(request_id, {}))
+        return merged
+
+    def on_event(message: dict[str, Any]) -> None:
+        method = message.get("method")
+        params = message.get("params", {})
+        request_id = params.get("requestId", "")
+        if method == "Network.requestWillBeSent":
+            requests[request_id] = params
+            if params.get("type") == "Image":
+                store.add(
+                    context,
+                    params.get("request", {}).get("url", ""),
+                    source="cdp-image",
+                    headers=headers_for(request_id),
+                )
+        elif method == "Network.requestWillBeSentExtraInfo":
+            extra[request_id] = clean_headers(params.get("headers"))
+            if requests.get(request_id, {}).get("type") == "Image":
+                store.add(
+                    context,
+                    requests[request_id].get("request", {}).get("url", ""),
+                    source="cdp-image",
+                    headers=headers_for(request_id),
+                )
+        elif method == "Network.responseReceived":
+            response = params.get("response", {})
+            mime = response.get("mimeType", "")
+            if mime.lower().startswith("image/"):
+                response_headers = response.get("headers", {})
+                length = (
+                    response_headers.get("content-length")
+                    or response_headers.get("Content-Length")
+                    or 0
+                )
+                try:
+                    size = int(length)
+                except (ValueError, TypeError):
+                    size = 0
+                store.add(
+                    context,
+                    response.get("url", ""),
+                    source="cdp-image",
+                    mime=mime,
+                    headers=headers_for(request_id),
+                    size=size,
+                )
+
+    client = CDPClient(target["webSocketDebuggerUrl"], on_event)
+    try:
+        client.call("Page.enable")
+        client.call("Network.enable")
+
+        def collect() -> None:
+            value = client.evaluate(DOM_SCAN_JS, timeout=60) or {}
+            if value.get("ua"):
+                context.user_agent = str(value["ua"])
+            for image in value.get("images", []):
+                store.add(
+                    context,
+                    image.get("url", ""),
+                    source=image.get("source", "dom"),
+                    width=image.get("naturalWidth", 0),
+                    height=image.get("naturalHeight", 0),
+                    display_width=image.get("displayWidth", 0),
+                    display_height=image.get("displayHeight", 0),
+                    alt=image.get("alt", ""),
+                    position=image.get("position", 1e30),
+                )
+
+        if reload_page:
+            client.call("Page.reload", {"ignoreCache": False})
+            client.pump(min(30.0, max(0.0, wait)))
+        elif scroll_page:
+            client.evaluate(SCROLL_JS, await_promise=True, timeout=60)
+        collect()
+        return {"ok": True, "error": "", "total": len(context.images)}
+    except CDPError as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        client.close()
+
+
+def request_headers(
+    context: Context, item: ImageItem, thumbnail: bool = False
+) -> dict[str, str]:
+    headers = dict(item.headers)
+    if context.user_agent:
+        headers.setdefault("user-agent", context.user_agent)
+    headers.setdefault("referer", item.page_url or context.page_url)
+    headers.setdefault(
+        "accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+    )
+    return headers
+
+
+def decode_data_url(url: str, limit: int = MAX_IMAGE) -> tuple[bytes, str]:
+    match = re.match(r"data:(image/[^;,]+)?(;base64)?,(.*)$", url, re.I | re.S)
+    if not match:
+        raise ValueError("Invalid data URL")
+    mime = match.group(1) or "image/png"
+    payload = match.group(3)
+    data = (
+        base64.b64decode(payload)
+        if match.group(2)
+        else urllib.parse.unquote_to_bytes(payload)
+    )
+    if len(data) > limit:
+        raise ValueError("Image exceeds the size limit")
+    return data, mime
+
+
+def fetch_image(
+    context: Context, item: ImageItem, limit: int = MAX_IMAGE, probe: bool = False
+) -> tuple[bytes, str, int]:
+    if item.url.startswith("data:image/"):
+        data, mime = decode_data_url(item.url, MAX_IMAGE if probe else limit)
+        total = len(data)
+        return data[:PROBE_BYTES] if probe else data, mime, total
+    headers = request_headers(context, item)
+    if probe:
+        headers["range"] = f"bytes=0-{min(limit, PROBE_BYTES) - 1}"
+    request = urllib.request.Request(
+        item.url, headers={key.title(): value for key, value in headers.items()}
+    )
+    with urllib.request.urlopen(request, timeout=25) as response:
+        mime = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
+        total = int(response.headers.get("Content-Length") or 0)
+        content_range = response.headers.get("Content-Range", "")
+        range_total = re.search(r"/(\d+)$", content_range)
+        if range_total:
+            total = int(range_total.group(1))
+        if total > limit and not probe:
+            raise ValueError(f"Image exceeds the {limit // 1024 // 1024} MiB limit")
+        chunks: list[bytes] = []
+        downloaded = 0
+        cap = min(limit, PROBE_BYTES) if probe else limit
+        while downloaded <= cap:
+            chunk = response.read(min(128 * 1024, cap + 1 - downloaded))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            downloaded += len(chunk)
+        if downloaded > cap:
+            if probe:
+                chunks[-1] = chunks[-1][: len(chunks[-1]) - (downloaded - cap)]
+                downloaded = cap
+            else:
+                raise ValueError(f"Image exceeds the {cap // 1024 // 1024} MiB limit")
+        data = b"".join(chunks)
+        if not probe and total and len(data) < total and response.status != 206:
+            raise ValueError(f"Incomplete image download: {len(data)}/{total} bytes")
+        return data, mime, total or len(data)
+
+
+def read_dimensions(data: bytes, mime: str, url: str) -> tuple[int, int]:
+    if mime == "image/svg+xml" or image_type(url, mime) == "svg":
+        text = data.decode("utf-8", "replace")[:PROBE_BYTES]
+        tag = re.search(r"<svg\b[^>]*>", text, re.I)
+        if not tag:
+            return 0, 0
+        attrs = dict(
+            (key.lower(), value)
+            for key, _, value in re.findall(
+                r"([:\w-]+)\s*=\s*(['\"])(.*?)\2", tag.group(0)
+            )
+        )
+
+        def number(value: str) -> int:
+            match = re.match(r"[\s]*([0-9.]+)", value or "")
+            return round(float(match.group(1))) if match else 0
+
+        width, height = number(attrs.get("width", "")), number(attrs.get("height", ""))
+        if (not width or not height) and attrs.get("viewbox"):
+            parts = re.split(r"[\s,]+", attrs["viewbox"].strip())
+            if len(parts) == 4:
+                width, height = round(float(parts[2])), round(float(parts[3]))
+        return width, height
+    from PIL import Image
+
+    with Image.open(io.BytesIO(data)) as image:
+        return image.size
+
+
+def probe_images(store: Store, context: Context, limit: int = 150) -> None:
+    with store.lock:
+        if context.probe_running:
+            return
+        context.probe_running = True
+        pending = [
+            item
+            for item in context.images.values()
+            if not item.width or not item.height or not item.size
+        ][:limit]
+
+    def worker() -> None:
+        def probe(item: ImageItem) -> None:
+            try:
+                data, mime, total = fetch_image(context, item, probe=True)
+                width, height = read_dimensions(data, mime, item.url)
+                item.width, item.height = width, height
+                item.size = total
+                item.mime = item.mime or mime
+                item.error = ""
+            except Exception as exc:
+                item.error = str(exc)[:300]
+
+        try:
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                list(pool.map(probe, pending))
+        finally:
+            context.probe_running = False
+
+    threading.Thread(target=worker, daemon=True, name="image-probe").start()
+
+
+def unused_path(path: Path) -> Path:
+    if not path.exists():
+        return path
+    for number in range(2, 10000):
+        other = path.with_name(f"{path.stem}-{number}{path.suffix}")
+        if not other.exists():
+            return other
+    raise RuntimeError("Could not generate a non-conflicting filename")
+
+
+def original_stem(item: ImageItem) -> str:
+    if item.url.startswith("data:"):
+        return "inline-image"
+    name = Path(urllib.parse.unquote(urllib.parse.urlsplit(item.url).path)).stem
+    return safe_name(name, "image")
+
+
+def convert_image(data: bytes, output: Path, convert: str, source_kind: str) -> None:
+    if convert == "original":
+        output.write_bytes(data)
+        return
+    if source_kind == "svg":
+        raise ValueError(
+            "SVG conversion is not supported; save using the original format"
+        )
+    from PIL import Image, ImageOps
+
+    Image.MAX_IMAGE_PIXELS = 200_000_000
+    with Image.open(io.BytesIO(data)) as source:
+        source.seek(0)
+        image = ImageOps.exif_transpose(source)
+        if convert == "jpg":
+            if image.mode in {"RGBA", "LA"} or "transparency" in image.info:
+                rgba = image.convert("RGBA")
+                background = Image.new("RGB", rgba.size, "white")
+                background.paste(rgba, mask=rgba.getchannel("A"))
+                image = background
+            else:
+                image = image.convert("RGB")
+            image.save(output, "JPEG", quality=92, optimize=True)
+        elif convert == "png":
+            image.save(output, "PNG", compress_level=6)
+        elif convert == "webp":
+            image.save(output, "WEBP", quality=90, method=4)
+        else:
+            raise ValueError("Unknown conversion format")
+
+
+def save_image(
+    context: Context, item: ImageItem, directory: Path, convert: str
+) -> Path:
+    data, mime, _ = fetch_image(context, item)
+    item.mime = item.mime or mime
+    kind = image_type(item.url, item.mime)
+    extension = EXTENSIONS.get(convert if convert != "original" else kind, ".img")
+    directory.mkdir(parents=True, exist_ok=True)
+    # Network work happens above in parallel; only name reservation and writes
+    # serialize.
+    with PATH_LOCK:
+        output = unused_path(directory / f"{original_stem(item)}{extension}")
+        temporary = output.with_suffix(output.suffix + ".part")
+        try:
+            convert_image(data, temporary, convert, kind)
+            os.replace(temporary, output)
+        finally:
+            with suppress(FileNotFoundError):
+                temporary.unlink()
+    item.size = item.size or len(data)
+    if not item.width or not item.height:
+        with suppress(Exception):
+            item.width, item.height = read_dimensions(data, item.mime, item.url)
+    return output
+
+
+def start_download(
+    store: Store,
+    context: Context,
+    item_ids: list[str],
+    mode: str,
+    convert: str,
+    folder: str,
+) -> Job:
+    item_ids = list(dict.fromkeys(item_ids))
+    if not item_ids or len(item_ids) > 500:
+        raise ValueError("Select between 1 and 500 images")
+    if mode not in {"files", "zip"} or convert not in {
+        "original",
+        "jpg",
+        "png",
+        "webp",
+    }:
+        raise ValueError("Invalid download parameters")
+    items = [store.get(context, item_id) for item_id in item_ids]
+    job = Job(
+        context_id=context.id,
+        total=len(items),
+        mode=mode,
+        convert=convert,
+        folder=safe_name(folder, "images") if folder.strip() else "",
+    )
+    with store.lock:
+        active = sum(
+            other.status in {"queued", "running"} for other in store.jobs.values()
+        )
+        if active >= 10:
+            raise ValueError("Too many active jobs; wait for completion or stop a job")
+        store.jobs[job.id] = job
+    base = Path(context.download_dir).expanduser()
+    directory = base / job.folder if job.folder else base
+    directory.mkdir(parents=True, exist_ok=True)
+
+    def worker() -> None:
+        job.status = "running"
+        try:
+            if mode == "files":
+                job.path = str(directory)
+
+                def save(item: ImageItem) -> None:
+                    if job.stop_event.is_set():
+                        raise RuntimeError("Stopped")
+                    path = save_image(context, item, directory, convert)
+                    with store.lock:
+                        job.completed += 1
+                    log("saved", path)
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    futures = {pool.submit(save, item): item for item in items}
+                    for future in as_completed(futures):
+                        item = futures[future]
+                        try:
+                            future.result()
+                        except Exception as exc:
+                            with store.lock:
+                                job.failed += 1
+                                job.errors.append(f"{item.url[:180]}: {exc}")
+                        if job.stop_event.is_set():
+                            for pending in futures:
+                                pending.cancel()
+                if job.stop_event.is_set():
+                    job.status = "stopped"
+                else:
+                    job.status = "done" if not job.failed else "done_with_errors"
+            else:
+                with PATH_LOCK:
+                    zip_path = unused_path(
+                        directory / f"{safe_name(context.title, 'images')}-"
+                        f"{datetime.now():%Y%m%d-%H%M%S}.zip"
+                    )
+                job.path = str(zip_path)
+                part = zip_path.with_suffix(".zip.part")
+                import tempfile
+
+                try:
+                    with (
+                        tempfile.TemporaryDirectory(
+                            prefix="image-catch-"
+                        ) as temporary_dir,
+                        zipfile.ZipFile(
+                            part, "w", zipfile.ZIP_DEFLATED, compresslevel=5
+                        ) as archive,
+                    ):
+                        used_names: set[str] = set()
+                        for item in items:
+                            if job.stop_event.is_set():
+                                raise RuntimeError("Stopped manually")
+                            try:
+                                path = save_image(
+                                    context, item, Path(temporary_dir), convert
+                                )
+                                name = path.name
+                                stem, suffix = Path(name).stem, Path(name).suffix
+                                number = 2
+                                while name in used_names:
+                                    name = f"{stem}-{number}{suffix}"
+                                    number += 1
+                                used_names.add(name)
+                                archive.write(path, name)
+                                job.completed += 1
+                            except Exception as exc:
+                                job.failed += 1
+                                job.errors.append(f"{item.url[:180]}: {exc}")
+                    if job.failed == len(items):
+                        raise RuntimeError("All image downloads failed")
+                    os.replace(part, zip_path)
+                    job.status = "done" if not job.failed else "done_with_errors"
+                finally:
+                    with suppress(FileNotFoundError):
+                        part.unlink()
+        except Exception as exc:
+            job.status = "stopped" if job.stop_event.is_set() else "error"
+            job.errors.append(str(exc))
+        finally:
+            job.finished = time.time()
+
+    threading.Thread(
+        target=worker, daemon=True, name=f"image-download-{job.id}"
+    ).start()
+    return job
+
+
+UI_HTML = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Image Catch</title>
+<style>
+:root{color-scheme:light;--bg:#f5f7fa;--header:#fffffff5;--panel:#ffffff;--line:#d6dde5;--text:#17202a;--muted:#607080;--accent:#087ea4;--green:#18794e;--red:#c73535;--control:#ffffff;--control-line:#aebdca;--primary:#dbeafe;--primary-line:#60a5fa;--thumb:#edf1f5}:root[data-theme="dark"]{color-scheme:dark;--bg:#101418;--header:#101418f5;--panel:#192027;--line:#34414c;--text:#e6edf3;--muted:#9daab6;--accent:#65b5ff;--green:#67d69a;--red:#ff8585;--control:#202a33;--control-line:#40505e;--primary:#175d8c;--primary-line:#2582ba;--thumb:#0b0e11}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace}header{background:var(--header);border-bottom:1px solid var(--line);padding:12px 18px}button,input,select{background:var(--control);color:var(--text);border:1px solid var(--control-line);border-radius:6px;padding:7px 9px}button{cursor:pointer}button:hover{border-color:var(--accent)}button.primary{background:var(--primary);border-color:var(--primary-line)}button.danger{color:var(--red)}.theme{display:inline-flex}.theme button{border-radius:0;margin-left:-1px}.theme button:first-child{border-radius:6px 0 0 6px;margin-left:0}.theme button:last-child{border-radius:0 6px 6px 0}.theme button[aria-pressed="true"]{position:relative;border-color:var(--accent);color:var(--accent);background:var(--bg)}.row{display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-top:7px}.filter-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}.filter-row .grow{min-width:0}.grow{flex:1;min-width:160px}h1{font-size:19px;margin:0}h2{font-size:15px;margin:22px 0 10px}.wrap{padding:0 18px 40px;max-width:1800px;margin:auto}.muted{color:var(--muted)}.small{font-size:12px}.error{color:var(--red);white-space:pre-wrap}#status{white-space:pre-wrap;margin-top:7px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px;margin-top:14px}.grid.large{grid-template-columns:repeat(auto-fill,minmax(340px,1fr))}.card{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden}.card.selected{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}.thumb{height:170px;background:var(--thumb);display:flex;align-items:center;justify-content:center;cursor:pointer}.large .thumb{height:260px}.thumb img{max-width:100%;max-height:100%;object-fit:contain}.check{position:absolute;top:8px;left:8px;width:20px;height:20px;z-index:2}.info{padding:9px}.url{font-size:11px;color:var(--muted);overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}.meta{margin:4px 0;color:var(--green)}.actions{display:flex;gap:5px;flex-wrap:wrap;margin-top:7px}.actions button{padding:4px 7px;font-size:12px}a{color:var(--accent);text-decoration:none}.empty{padding:30px;color:var(--muted);text-align:center}.job{background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:9px;margin:6px 0}.job pre{white-space:pre-wrap;color:var(--red);max-height:150px;overflow:auto}footer{color:var(--muted);font-size:12px;margin-top:25px}@media(max-width:650px){.grid{grid-template-columns:repeat(auto-fill,minmax(155px,1fr))}.thumb{height:140px}}
+</style></head><body><header><div class="row" style="margin:0"><h1>Image Catch</h1><span id="page-title" class="muted"></span><span class="grow"></span><div class="theme" role="group" aria-label="Color theme"><button type="button" data-theme-choice="system" aria-pressed="true">System</button><button type="button" data-theme-choice="light" aria-pressed="false">Light</button><button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button></div><button id="close" class="danger">Close</button></div>
+<div class="row" data-control-row="capture"><button id="scan" class="primary">Scan</button><button id="scroll">Scroll and scan</button><button id="reload">Reload and capture for 5 seconds</button><button id="probe">Read dimensions</button><span id="counts" class="muted"></span></div>
+<div class="row filter-row" data-control-row="filter"><input id="minw" type="number" min="0" placeholder="Min width" title="Minimum width"><input id="minh" type="number" min="0" placeholder="Min height" title="Minimum height"><input id="query" class="grow" placeholder="Filter URL or alt text"><select id="type"><option value="">All formats</option><option>jpg</option><option>png</option><option>gif</option><option>webp</option><option>avif</option><option>svg</option><option>tiff</option><option>bmp</option><option>ico</option></select><select id="shape"><option value="">Any aspect ratio</option><option value="square">Square</option><option value="wide">Landscape</option><option value="tall">Portrait</option></select><select id="sort"><option value="position">Page position</option><option value="pixels">Pixel count</option><option value="size">File size</option><option value="url">URL</option></select></div>
+<div class="row" data-control-row="selection"><button id="all">Select filtered</button><button id="none">Clear selection</button></div>
+<div class="row" data-control-row="download"><button id="download" class="primary">Download selected</button><button id="zip">Download ZIP</button><select id="convert"><option value="original">Original format</option><option value="jpg">Convert to JPG</option><option value="png">Convert to PNG</option><option value="webp">Convert to WebP</option></select><input id="folder" class="grow" placeholder="Download subfolder; leave blank to save directly"></div>
+<div class="row" data-control-row="manual"><input id="manual" class="grow" placeholder="Add an image URL manually"><button id="add">Add</button></div><div id="status" class="muted"></div></header>
+<main class="wrap"><div id="page-url" class="small muted"></div><div id="save-dir" class="small muted"></div><div id="grid" class="grid"></div><h2>Download jobs</h2><div id="jobs"></div><footer>Local previews; up to 500 images and 200 MiB per file. Conversion keeps the first animation frame. Verify image copyrights and permissions.</footer></main>
+<script>
+const TOKEN=__TOKEN__,CTX=__CTX__,$=id=>document.getElementById(id);let state={images:[],jobs:[]},selected=new Set(),filtered=[];
+const themeMedia=window.matchMedia?window.matchMedia('(prefers-color-scheme: dark)'):null;let theme='system';try{theme=localStorage.getItem('imageCatchTheme')||'system'}catch(e){}
+function applyTheme(){if(!['system','light','dark'].includes(theme))theme='system';const resolved=theme==='system'?(themeMedia&&themeMedia.matches?'dark':'light'):theme;document.documentElement.dataset.theme=resolved;for(const button of document.querySelectorAll('[data-theme-choice]'))button.setAttribute('aria-pressed',String(button.dataset.themeChoice===theme))}
+function setTheme(value){theme=value;try{localStorage.setItem('imageCatchTheme',theme)}catch(e){}applyTheme()}
+for(const button of document.querySelectorAll('[data-theme-choice]'))button.onclick=()=>setTheme(button.dataset.themeChoice);if(themeMedia&&themeMedia.addEventListener)themeMedia.addEventListener('change',()=>{if(theme==='system')applyTheme()});applyTheme();
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+async function api(path,data={},method='POST'){const r=await fetch(path,{method,headers:{'Content-Type':'application/json','X-Image-Catch-Token':TOKEN},body:method==='POST'?JSON.stringify({...data,ctx:CTX}):undefined});const j=await r.json().catch(()=>({ok:false,error:'Invalid response'}));if(!r.ok||j.ok===false)throw new Error(j.error||r.statusText);return j}
+function say(t,error=false){$('status').textContent=t||'';$('status').className=error?'error':'muted'}
+function fmt(n){if(!n)return'Unknown';const u=['B','KiB','MiB'];let i=0;while(n>=1024&&i<2){n/=1024;i++}return n.toFixed(i?1:0)+' '+u[i]}
+function filteredImages(){const q=$('query').value.toLowerCase(),minw=+$('minw').value||0,minh=+$('minh').value||0,type=$('type').value,shape=$('shape').value,sort=$('sort').value;let a=state.images.filter(x=>x.width>=minw&&x.height>=minh&&(!type||x.kind===type)&&(!q||(x.url+' '+x.alt).toLowerCase().includes(q))&&(!shape||(shape==='square'?Math.abs(x.width-x.height)<Math.max(2,Math.max(x.width,x.height)*.05):shape==='wide'?x.width>x.height:x.height>x.width)));a.sort((x,y)=>sort==='pixels'?y.width*y.height-x.width*x.height:sort==='size'?y.size-x.size:sort==='url'?x.url.localeCompare(y.url):x.position-y.position);return a}
+function render(){const c=state.context;if(c){$('page-title').textContent=c.title;$('page-url').textContent=c.page_url;$('save-dir').textContent='Save to: '+c.download_dir;if(!$('folder').dataset.init){$('folder').value=c.title;$('folder').dataset.init='1'}$('probe').disabled=c.probe_running;$('probe').textContent=c.probe_running?'Reading dimensions...':'Read dimensions'}
+ filtered=filteredImages();$('counts').textContent=`Showing ${filtered.length} / ${state.images.length}; selected ${selected.size}`;
+ $('grid').className='grid';$('grid').innerHTML=filtered.map(x=>`<article class="card ${selected.has(x.id)?'selected':''}"><input class="check" type="checkbox" ${selected.has(x.id)?'checked':''} onchange="toggle('${x.id}',this.checked)"><div class="thumb" onclick="toggle('${x.id}',!selected.has('${x.id}'))"><img loading="lazy" src="/image?ctx=${CTX}&id=${x.id}&token=${encodeURIComponent(TOKEN)}" alt=""></div><div class="info"><div class="meta">${esc(x.kind.toUpperCase())} | ${x.width||'?'}x${x.height||'?'} | ${fmt(x.size)}</div><div class="url" title="${esc(x.url)}">${esc(x.alt||x.url)}</div><div class="actions"><button onclick="one('${x.id}')">Download</button></div>${x.error?'<div class="small error">'+esc(x.error)+'</div>':''}</div></article>`).join('')||'<div class="empty">No images match the current filters. Scroll the page or reload and capture, then scan again.</div>';
+ $('jobs').innerHTML=state.jobs.map(j=>`<div class="job"><b>${esc(j.status)}</b> | ${esc(j.mode)} | Succeeded ${j.completed} / ${j.total}; failed ${j.failed}${['queued','running'].includes(j.status)?` <button class="danger" onclick="stopJob('${j.id}')">Stop</button>`:''}<div class="url">${esc(j.path)}</div>${j.errors.length?'<pre>'+esc(j.errors.join('\n'))+'</pre>':''}</div>`).join('')||'<div class="muted">No jobs</div>'}
+function toggle(id,value){value?selected.add(id):selected.delete(id);render()}
+async function refresh(){try{state=await api('/api/state?ctx='+encodeURIComponent(CTX),{},'GET');render()}catch(e){say(e.message,true)}}
+async function scan(mode){for(const id of['scan','scroll','reload'])$(id).disabled=true;say(mode==='reload'?'Reloading the original page and listening for image requests...':mode==='scroll'?'Scrolling the original page to trigger lazy loading...':'Enumerating DOM, CSS, and Performance images...');try{if(mode==='reload')selected.clear();const r=await api('/api/scan',{reload:mode==='reload',scroll:mode==='scroll',wait:5});say((r.cdp.ok?'Scan complete.':r.cdp.error)+' Total: '+r.total+'.');await refresh();if(!r.cdp.ok||state.images.length)await api('/api/probe',{})}catch(e){say(e.message,true)}finally{for(const id of['scan','scroll','reload'])$(id).disabled=false}}
+async function start(mode,ids=null){ids=ids||[...selected];if(!ids.length)return say('Select at least one image first',true);try{await api('/api/download',{ids,mode,convert:$('convert').value,folder:$('folder').value});say('Job started');await refresh()}catch(e){say(e.message,true)}}
+function one(id){start('files',[id])}
+async function stopJob(id){await api('/api/stop',{job:id});say('Stop requested; active network requests exit after timing out or completing')}
+$('scan').onclick=()=>scan('scan');$('scroll').onclick=()=>scan('scroll');$('reload').onclick=()=>{if(confirm('Reload the original tab? Unsaved page actions may be lost.'))scan('reload')};$('probe').onclick=async()=>{await api('/api/probe',{});say('Reading dimensions in the background')};
+$('all').onclick=()=>{filtered.forEach(x=>selected.add(x.id));render()};$('none').onclick=()=>{selected.clear();render()};$('download').onclick=()=>start('files');$('zip').onclick=()=>start('zip');
+for(const id of['query','minw','minh','type','shape','sort'])$(id).oninput=render;
+$('add').onclick=async()=>{const url=$('manual').value.trim();if(!url)return;try{await api('/api/manual',{url});$('manual').value='';await refresh()}catch(e){say(e.message,true)}};$('manual').onkeydown=e=>{if(e.key==='Enter')$('add').click()};
+$('close').onclick=async()=>{if(!confirm('Stop all jobs, shut down Image Catch, and close this tab?'))return;try{await api('/api/shutdown',{close:true});clearInterval(poll);window.close();say('Service stopped. If this tab remains open, run :tab-close.')}catch(e){say(e.message,true)}};
+refresh().then(()=>scan('scan'));const poll=setInterval(refresh,2000);
+</script></body></html>"""
+
+
+class ImageHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address: tuple[str, int], store: Store, token: str) -> None:
+        self.store = store
+        self.token = token
+        self.last_seen = time.monotonic()
+        self.tab_timeout = TAB_TIMEOUT
+        super().__init__(address, ImageHandler)
+
+
+def watch_webui_tabs(server: ImageHTTPServer) -> None:
+    while True:
+        remaining = server.tab_timeout - (time.monotonic() - server.last_seen)
+        if remaining <= 0:
+            log("WebUI heartbeat expired; shutting down")
+            server.shutdown()
+            return
+        time.sleep(min(1.0, remaining))
+
+
+class ImageHandler(BaseHTTPRequestHandler):
+    server: ImageHTTPServer
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        log(fmt % args)
+
+    def send_data(
+        self, status: int, data: bytes, content_type: str, cache: bool = False
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header(
+            "Cache-Control", "private,max-age=600" if cache else "no-store"
+        )
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self' data:; script-src 'unsafe-inline'; "
+            "style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:",
+        )
+        self.end_headers()
+        with suppress(BrokenPipeError, ConnectionResetError):
+            self.wfile.write(data)
+
+    def send_json(self, value: Any, status: int = 200) -> None:
+        self.send_data(status, json_bytes(value), "application/json; charset=utf-8")
+
+    def authorized(self) -> bool:
+        if not secrets.compare_digest(
+            self.headers.get("X-Image-Catch-Token", ""), self.server.token
+        ):
+            self.send_json({"ok": False, "error": "Invalid local access token"}, 403)
+            return False
+        return True
+
+    def body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length < 0 or length > MAX_BODY:
+            raise ValueError("Request body is too large")
+        data = self.rfile.read(length)
+        return json.loads(data.decode("utf-8")) if data else {}
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        params = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == "/":
+            if not secrets.compare_digest(
+                params.get("token", [""])[0], self.server.token
+            ):
+                self.send_json(
+                    {"ok": False, "error": "Invalid local access token"}, 403
+                )
+                return
+            context_id = params.get("ctx", [""])[0]
+            try:
+                self.server.store.context(context_id)
+                self.server.last_seen = time.monotonic()
+                page = UI_HTML.replace(
+                    "__TOKEN__", json.dumps(self.server.token)
+                ).replace("__CTX__", json.dumps(context_id))
+                self.send_data(200, page.encode("utf-8"), "text/html; charset=utf-8")
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, 404)
+            return
+        if parsed.path == "/image":
+            if not secrets.compare_digest(
+                params.get("token", [""])[0], self.server.token
+            ):
+                self.send_json(
+                    {"ok": False, "error": "Invalid local access token"}, 403
+                )
+                return
+            try:
+                context = self.server.store.context(params.get("ctx", [""])[0])
+                item = self.server.store.get(context, params.get("id", [""])[0])
+                data, mime, _ = fetch_image(context, item, limit=MAX_PREVIEW)
+                if not mime.startswith("image/"):
+                    mime = (
+                        mimetypes.guess_type(item.url)[0] or "application/octet-stream"
+                    )
+                self.send_data(200, data, mime, cache=True)
+            except Exception as exc:
+                log("preview", repr(exc))
+                self.send_json({"ok": False, "error": str(exc)}, 404)
+            return
+        if not self.authorized():
+            return
+        try:
+            if parsed.path == "/api/health":
+                self.send_json(
+                    {
+                        "ok": True,
+                        "version": VERSION,
+                        "pid": os.getpid(),
+                        "cdp_port": CDP_PORT,
+                    }
+                )
+                return
+            if parsed.path == "/api/state":
+                self.server.last_seen = time.monotonic()
+                context = self.server.store.context(params.get("ctx", [""])[0])
+                with self.server.store.lock:
+                    images = sorted(
+                        context.images.values(),
+                        key=lambda item: (item.position, item.url),
+                    )
+                    jobs = sorted(
+                        (
+                            job
+                            for job in self.server.store.jobs.values()
+                            if job.context_id == context.id
+                        ),
+                        key=lambda job: job.created,
+                        reverse=True,
+                    )
+                    result = {
+                        "ok": True,
+                        "context": context.public(),
+                        "images": [item.public() for item in images],
+                        "jobs": [job.public() for job in jobs],
+                    }
+                self.send_json(result)
+                return
+            self.send_json({"ok": False, "error": "Unknown endpoint"}, 404)
+        except Exception as exc:
+            self.send_json({"ok": False, "error": str(exc)}, 400)
+
+    def do_POST(self) -> None:
+        if not self.authorized():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        try:
+            data = self.body()
+            store = self.server.store
+            if parsed.path == "/api/context":
+                context = Context(
+                    page_url=str(data.get("page_url", "")),
+                    current_url=str(data.get("current_url", "")),
+                    title=str(data.get("title", "Current page")),
+                    download_dir=str(data["download_dir"]),
+                    user_agent=str(data.get("user_agent", "")),
+                    hint_url=str(data.get("hint_url", "")),
+                )
+                store.add_context(context)
+                if context.hint_url:
+                    store.add(context, context.hint_url, source="manual")
+                scan_html(store, context, str(data.get("html", ""))[:MAX_HTML])
+                scan_html(store, context, str(data.get("selected_html", ""))[:MAX_HTML])
+                self.send_json({"ok": True, "ctx": context.id})
+                return
+            if parsed.path == "/api/shutdown":
+                with store.lock:
+                    jobs = list(store.jobs.values())
+                for job in jobs:
+                    job.stop_event.set()
+                self.send_json({"ok": True})
+                if data.get("close"):
+                    timer = threading.Timer(0.15, qute_command, args=("tab-close",))
+                    timer.daemon = True
+                    timer.start()
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+            context = store.context(str(data.get("ctx", "")))
+            if parsed.path == "/api/scan":
+                if data.get("reload"):
+                    with store.lock:
+                        context.images.clear()
+                result = scan_cdp(
+                    store,
+                    context,
+                    bool(data.get("reload")),
+                    bool(data.get("scroll")),
+                    min(30.0, max(0.0, float(data.get("wait", 0)))),
+                )
+                self.send_json(
+                    {"ok": True, "cdp": result, "total": len(context.images)}
+                )
+                return
+            if parsed.path == "/api/probe":
+                probe_images(store, context)
+                self.send_json({"ok": True})
+                return
+            if parsed.path == "/api/manual":
+                url = normalize_url(str(data.get("url", "")), context.page_url)
+                if not url.startswith(("http://", "https://", "data:image/")):
+                    raise ValueError("Only HTTP(S) and data:image URLs are accepted")
+                if not store.add(context, url, source="manual"):
+                    raise ValueError("Could not add the image URL")
+                self.send_json({"ok": True})
+                return
+            if parsed.path == "/api/download":
+                job = start_download(
+                    store,
+                    context,
+                    list(data.get("ids", [])),
+                    str(data.get("mode", "files")),
+                    str(data.get("convert", "original")),
+                    str(data.get("folder", "")),
+                )
+                self.send_json({"ok": True, "job": job.public()})
+                return
+            if parsed.path == "/api/stop":
+                job = store.jobs.get(str(data.get("job", "")))
+                if not job or job.context_id != context.id:
+                    raise ValueError("Job not found")
+                job.stop_event.set()
+                self.send_json({"ok": True})
+                return
+            self.send_json({"ok": False, "error": "Unknown endpoint"}, 404)
+        except Exception as exc:
+            log("request error", repr(exc))
+            self.send_json({"ok": False, "error": str(exc)}, 400)
+
+
+def state_base() -> Path:
+    if os.environ.get("IMAGE_CATCH_STATE_DIR"):
+        return Path(
+            os.path.expandvars(os.environ["IMAGE_CATCH_STATE_DIR"])
+        ).expanduser()
+    if os.environ.get("QUTE_DATA_DIR"):
+        return Path(os.environ["QUTE_DATA_DIR"]) / APP
+    if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+        return Path(os.environ["LOCALAPPDATA"]) / APP
+    return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / APP
+
+
+def state_file(state_dir: Path) -> Path:
+    return state_dir / "server.json"
+
+
+def http_json(url: str, *, token: str, data: Any = None, timeout: float = 2) -> Any:
+    request = urllib.request.Request(
+        url, data=json_bytes(data) if data is not None else None
+    )
+    request.add_header("X-Image-Catch-Token", token)
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
+    with LOCAL_HTTP.open(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def healthy(state: dict[str, Any]) -> bool:
+    try:
+        result = http_json(
+            f"http://127.0.0.1:{state['port']}/api/health",
+            token=state["token"],
+            timeout=0.6,
+        )
+        return bool(result.get("ok")) and int(result.get("cdp_port", -1)) == CDP_PORT
+    except Exception:
+        return False
+
+
+def secure_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        with suppress(OSError):
+            os.chmod(path, 0o700)
+
+
+@contextmanager
+def daemon_lock(state_dir: Path) -> Iterator[None]:
+    # The OS releases this lock on close or process termination.
+    with open(state_dir / "server.lock", "a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+        else:
+            import fcntl
+
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                if os.name == "nt":
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        "Timed out waiting for the Image Catch service startup lock"
+                    ) from exc
+                time.sleep(0.1)
+        yield
+
+
+def launch_daemon(state_dir: Path) -> dict[str, Any]:
+    secure_dir(state_dir)
+    with daemon_lock(state_dir):
+        path = state_file(state_dir)
+        if path.exists():
+            try:
+                state = json.loads(path.read_text("utf-8"))
+                if healthy(state):
+                    return state
+            except Exception:
+                pass
+            with suppress(OSError):
+                path.unlink()
+
+        log_path = state_dir / "daemon.log"
+        with open(log_path, "ab") as output:
+            if os.name != "nt":
+                with suppress(OSError):
+                    os.chmod(log_path, 0o600)
+            command = [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "__daemon__",
+                str(state_dir),
+            ]
+            kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": output,
+                "stderr": subprocess.STDOUT,
+                "cwd": str(state_dir),
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = (
+                    subprocess.DETACHED_PROCESS
+                    | subprocess.CREATE_NEW_PROCESS_GROUP
+                    | subprocess.CREATE_NO_WINDOW
+                )
+            else:
+                kwargs["start_new_session"] = True
+            process = subprocess.Popen(command, **kwargs)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if path.exists():
+                try:
+                    state = json.loads(path.read_text("utf-8"))
+                    if healthy(state):
+                        return state
+                except Exception:
+                    pass
+            if process.poll() is not None:
+                break
+            time.sleep(0.1)
+        try:
+            tail = log_path.read_text("utf-8", "replace")[-4000:]
+        except OSError:
+            tail = ""
+        raise RuntimeError(f"Local service failed to start (PID {process.pid}). {tail}")
+
+
+def run_daemon(state_dir: Path) -> int:
+    secure_dir(state_dir)
+    token = secrets.token_urlsafe(32)
+    store = Store()
+    try:
+        server = ImageHTTPServer(("127.0.0.1", 0), store, token)
+    except OSError as exc:
+        print(f"Could not bind a local port: {exc}", file=sys.stderr)
+        return 1
+    state = {
+        "port": server.server_address[1],
+        "token": token,
+        "pid": os.getpid(),
+        "cdp_port": CDP_PORT,
+    }
+    temporary = state_file(state_dir).with_suffix(f".{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(state), "utf-8")
+    if os.name != "nt":
+        with suppress(OSError):
+            os.chmod(temporary, 0o600)
+    os.replace(temporary, state_file(state_dir))
+    log("listening", state["port"], "pid", os.getpid())
+
+    def terminate(signum: int, frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    try:
+        signal.signal(signal.SIGTERM, terminate)
+        signal.signal(signal.SIGINT, terminate)
+    except (ValueError, OSError):
+        pass
+    threading.Thread(
+        target=watch_webui_tabs, args=(server,), daemon=True, name="image-tab-watchdog"
+    ).start()
+    try:
+        server.serve_forever(poll_interval=0.3)
+    finally:
+        server.server_close()
+        with store.lock:
+            jobs = list(store.jobs.values())
+        for job in jobs:
+            job.stop_event.set()
+        try:
+            current = json.loads(state_file(state_dir).read_text("utf-8"))
+            if current.get("token") == token:
+                state_file(state_dir).unlink()
+        except OSError:
+            pass
+    return 0
+
+
+def qute_command(command: str) -> None:
+    fifo = os.environ.get("QUTE_FIFO")
+    if fifo:
+        with open(fifo, "a", encoding="utf-8") as handle:
+            handle.write(command.rstrip("\n") + "\n")
+
+
+def qute_message(message: str, error: bool = False) -> None:
+    qute_command(
+        ("message-error " if error else "message-info ")
+        + json.dumps(message, ensure_ascii=False)
+    )
+
+
+def client_main() -> int:
+    parser = argparse.ArgumentParser(prog=APP)
+    parser.add_argument(
+        "--webui", action="store_true", help="open the native WebUI in a new tab"
+    )
+    parser.add_argument("--save-dir", metavar="DIRECTORY", help="save directory")
+    args = parser.parse_args()
+    if not args.webui:
+        parser.print_help()
+        return 2
+    if not os.environ.get("QUTE_FIFO"):
+        print(__doc__)
+        print(
+            f"Current CDP port: {CDP_PORT}. "
+            "Run with qutebrowser's :spawn --userscript command.",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        state = launch_daemon(state_base() / str(CDP_PORT))
+        mode = os.environ.get("QUTE_MODE", "command")
+        current_url = os.environ.get("QUTE_CURRENT_URL", "") if mode == "hints" else ""
+        selected_url = os.environ.get("QUTE_URL", "")
+        page_url = current_url or selected_url
+        download_dir = (
+            args.save_dir
+            or os.environ.get("QUTE_DOWNLOAD_DIR")
+            or str(Path.home() / "Downloads")
+        )
+        payload = {
+            "page_url": page_url,
+            "current_url": current_url,
+            "hint_url": selected_url if mode == "hints" else "",
+            "title": os.environ.get("QUTE_TITLE")
+            or os.environ.get("QUTE_SELECTED_TEXT")
+            or "Current page",
+            "download_dir": str(Path(os.path.expandvars(download_dir)).expanduser()),
+            "user_agent": os.environ.get("QUTE_USER_AGENT", ""),
+            "html": read_limited(os.environ.get("QUTE_HTML")),
+            "selected_html": os.environ.get("QUTE_SELECTED_HTML", "")[:MAX_HTML],
+        }
+        result = http_json(
+            f"http://127.0.0.1:{state['port']}/api/context",
+            token=state["token"],
+            data=payload,
+            timeout=15,
+        )
+        ui_url = f"http://127.0.0.1:{state['port']}/?ctx={urllib.parse.quote(result['ctx'])}&token={urllib.parse.quote(state['token'])}"
+        qute_command("open -t " + ui_url)
+        qute_message(
+            "Image Catch: image page opened; use Scroll and scan for pages with many lazy-loaded images."
+        )
+        return 0
+    except Exception as exc:
+        qute_message(f"Image Catch failed to start: {exc}", error=True)
+        print(f"{APP}: {exc}", file=sys.stderr)
+        return 1
+
+
+def main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "__daemon__":
+        return run_daemon(Path(sys.argv[2]))
+    return client_main()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
