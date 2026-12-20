@@ -1,2 +1,4 @@
 __pycache__/
 *.pyc
+.skillshare/
+/userscripts/media_catch
