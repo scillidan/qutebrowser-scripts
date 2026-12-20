@@ -6,10 +6,10 @@
 """Copy a qutebrowser selection or page element to the clipboard as Markdown.
 
 Config (recommended):
-    config.bind(",ym", "spawn --userscript yank_sel_md")
+    config.bind(",ym", "spawn --userscript yank_select_as_markdown")
 
 Commands:
-    :spawn --userscript yank_sel_md
+    :spawn --userscript yank_select_as_markdown
 
 Notes:
     With a selection, converts it to Markdown; otherwise, prompts for an
@@ -177,7 +177,7 @@ def read_rich_clipboard(expected_seq, timeout=6.0):
 
 
 def seq_file():
-    return os.path.join(tempfile.gettempdir(), "yank_sel_md_clipseq")
+    return os.path.join(tempfile.gettempdir(), "yank_select_as_markdown_clipseq")
 
 
 def get_seq():
@@ -218,13 +218,13 @@ def rich_mode():
     elif plain:
         src = plain
     else:
-        fifo_msg("message-error", "yank_sel_md: no rich text on clipboard")
+        fifo_msg("message-error", "yank_select_as_markdown: no rich text on clipboard")
         sys.exit(0)
     try:
         clip(src)
         fifo_msg("message-info", f"selected markdown copied ({len(src)} chars)")
     except Exception as e:
-        fifo_msg("message-error", f"yank_sel_md: {e}")
+        fifo_msg("message-error", f"yank_select_as_markdown: {e}")
 
 
 if "--rich" in sys.argv:
@@ -238,19 +238,20 @@ if mode == "command":
         if fifo:
             with open(fifo, "a", encoding="utf-8") as f:
                 f.write(
-                    "debug-webaction Copy ;; spawn --userscript yank_sel_md --rich\n"
+                    "debug-webaction Copy ;; "
+                    "spawn --userscript yank_select_as_markdown --rich\n"
                 )
     else:
         # nothing selected yet: let the user pick an element via hints
         if fifo:
             with open(fifo, "a", encoding="utf-8") as f:
-                f.write("hint elements userscript yank_sel_md\n")
+                f.write("hint elements userscript yank_select_as_markdown\n")
     sys.exit(0)
 
 # hints mode: convert the picked element
 src = html or text
 if not src:
-    fifo_msg("message-warning", "yank_sel_md: element has no text")
+    fifo_msg("message-warning", "yank_select_as_markdown: element has no text")
     sys.exit(0)
 if html:
     src = html_to_md(html)
@@ -258,4 +259,4 @@ try:
     clip(src)
     fifo_msg("message-info", f"selected markdown copied ({len(src)} chars)")
 except Exception as e:
-    fifo_msg("message-error", f"yank_sel_md: {e}")
+    fifo_msg("message-error", f"yank_select_as_markdown: {e}")

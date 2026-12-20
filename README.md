@@ -4,13 +4,13 @@
 
 ```sh
 # just
-just install yank_sel_md
+just install yank_select_as_markdown
 ```
 
 Add the following to `config.py` of qutebrowser:
 
 ```py
-config.bind(",ys", "spawn --userscript yank_sel_md")
+config.bind(",ys", "spawn --userscript yank_select_as_markdown")
 ```
 
 ## `QUTE_CONFIG_DIR` is not a qutebrowser override

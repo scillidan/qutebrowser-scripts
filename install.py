@@ -58,11 +58,10 @@ def stub_content(script):
 def is_stub(path):
     if path.is_symlink() or not path.is_file():
         return False
-    script = resolve(path.name)
-    if script is None:
-        return False
     try:
-        return path.read_text(encoding="ascii", errors="ignore") == stub_content(script)
+        return path.read_text(encoding="ascii", errors="ignore") == stub_content(
+            Path(path.name)
+        )
     except OSError:
         return False
 
@@ -88,7 +87,7 @@ def remove_cmd(name, target):
     if cmd is None or not cmd.is_file() or cmd.is_symlink():
         return
     content = cmd.read_text(encoding="ascii", errors="ignore")
-    expected = {cmd_content(Path(name))}
+    expected = {cmd_content(Path(name)), cmd_content(SCRIPTS / name, direct=True)}
     script = resolve(name)
     if script is not None:
         expected.add(cmd_content(script, direct=True))
@@ -136,7 +135,16 @@ def main():
     for name in dict.fromkeys(a.names):
         src = resolve(name)
         if src is None:
-            p.error(f"no such script: {name}")
+            if (
+                a.action == "uninstall"
+                and name
+                and "/" not in name
+                and "\\" not in name
+                and name not in (".", "..")
+            ):
+                src = Path(name)
+            else:
+                p.error(f"no such script: {name}")
         files.append(src)
 
     target = target_dir()
@@ -150,7 +158,7 @@ def main():
 
     if a.action == "install":
         if not files:
-            p.error("specify at least one file: just install yank_sel_md")
+            p.error("specify at least one file: just install yank_select_as_markdown")
         target.mkdir(parents=True, exist_ok=True)
         for src in files:
             dst = target / src.name
