@@ -1,0 +1,264 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["feedsearch-crawler==2.1.8"]
+# [tool.uv]
+# # uvloop is an unconditional upstream dependency but does not support Windows.
+# exclude-dependencies = ["uvloop"]
+# ///
+"""Find RSS, Atom, and JSON feeds with feedsearch-crawler.
+
+Config (recommended):
+    config.bind(",rf", "spawn --userscript rss_feed_find")
+
+Commands:
+    :spawn --userscript rss_feed_find
+    :spawn --userscript rss_feed_find --auto-save --save-dir '$HOME/Downloads'
+    :spawn --userscript rss_feed_find --save-as
+    uv run --script userscripts/rss_feed_find https://example.com
+    uv run --script userscripts/rss_feed_find https://example.com --auto-save
+
+Feed URLs are printed one per line and yanked in qutebrowser. No WebUI or HTML
+report is created. --auto-save downloads one feed directly and packs multiple
+feeds into ZIP; --save-as uses qutebrowser's native save prompt instead. The
+automatic save directory defaults to QUTE_DOWNLOAD_DIR. Existing files are
+never replaced. Downloads use no browser cookies.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+USER_AGENT = "qutebrowser-rss-feed-find/2.0"
+
+
+def find_feeds(url: str, user_agent: str = "") -> list[Any]:
+    from feedsearch_crawler import search_with_info
+
+    result = search_with_info(
+        url,
+        try_urls=True,
+        user_agent=user_agent or USER_AGENT,
+        favicon_data_uri=False,
+    )
+    if result.root_error:
+        raise RuntimeError(result.root_error.message)
+    return result.feeds
+
+
+def download_feed(feed: Any, user_agent: str) -> bytes:
+    request = urllib.request.Request(
+        str(feed.url),
+        headers={
+            "User-Agent": user_agent or USER_AGENT,
+            "Accept": "application/rss+xml, application/atom+xml, "
+            "application/feed+json, application/xml, text/xml, */*;q=0.1",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        content = response.read(20 * 1024 * 1024 + 1)
+    if len(content) > 20 * 1024 * 1024:
+        raise ValueError("Feed exceeds the 20 MiB download limit")
+    return content
+
+
+def try_download(feed: Any, user_agent: str) -> tuple[Any, bytes, str]:
+    try:
+        return feed, download_feed(feed, user_agent), ""
+    except Exception as exc:
+        return feed, b"", str(exc)[:250]
+
+
+def download_stem(value: str) -> str:
+    value = re.sub(r'[\x00-\x1f<>:"/\\|?*]+', "_", value).strip(" ._")
+    value = value[:80].rstrip(" ._") or "feed"
+    if value.upper() in {"CON", "PRN", "AUX", "NUL"}:
+        value = "_" + value
+    return value
+
+
+def unused_path(path: Path) -> Path:
+    if not path.exists():
+        return path
+    for number in range(2, 10000):
+        other = path.with_name(f"{path.stem}-{number}{path.suffix}")
+        if not other.exists():
+            return other
+    raise RuntimeError("Could not generate a non-conflicting filename")
+
+
+def save_feeds(
+    downloaded: list[tuple[Any, bytes]], page_title: str, save_dir: str
+) -> Path:
+    if not downloaded:
+        raise ValueError("No feed content to save")
+    directory = Path(os.path.expandvars(save_dir)).expanduser().resolve()
+    output = directory / download_stem(page_title)
+    if len(downloaded) == 1:
+        feed, content = downloaded[0]
+        output = output.with_name(download_stem(feed.title))
+        output = output.with_suffix(
+            ".json" if content.lstrip().startswith(b"{") else ".xml"
+        )
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output = unused_path(output)
+        output.write_bytes(content)
+        return output
+    output = output.with_suffix(".zip")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output = unused_path(output)
+    temporary = unused_path(output.with_suffix(".zip.part"))
+    try:
+        with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
+            for index, (feed, content) in enumerate(downloaded, 1):
+                extension = ".json" if content.lstrip().startswith(b"{") else ".xml"
+                name = f"{index:02d}-{download_stem(feed.title)}{extension}"
+                archive.writestr(name, content)
+        os.replace(temporary, output)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            temporary.unlink()
+    return output
+
+
+def qute_command(command: str) -> None:
+    fifo = os.environ.get("QUTE_FIFO")
+    if fifo:
+        with open(fifo, "a", encoding="utf-8") as handle:
+            handle.write(command.rstrip("\n") + "\n")
+
+
+def qute_message(message: str, error: bool = False) -> None:
+    qute_command(
+        ("message-error " if error else "message-info ")
+        + json.dumps(message, ensure_ascii=False)
+    )
+
+
+def yank_urls(urls: list[str]) -> None:
+    # shortcut: non-Windows multi-URL yanks stay single-line; extend when needed.
+    text = "\n".join(urls) if os.name == "nt" else " ".join(urls)
+    if len(urls) > 1 and os.name == "nt":
+        # QUTE_FIFO is line-based and yank inline does not decode escaped newlines.
+        subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::InputEncoding=[Text.Encoding]::UTF8; "
+                "[Console]::In.ReadToEnd() | Set-Clipboard",
+            ],
+            input=text,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+    else:
+        qute_command("yank inline " + json.dumps(text, ensure_ascii=False))
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Find website feeds with feedsearch-crawler"
+    )
+    parser.add_argument("url", nargs="?", help="Page URL; defaults to QUTE_URL")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--auto-save", action="store_true", help="download all feeds")
+    action.add_argument(
+        "--save-as", action="store_true", help="ask where to save with qutebrowser"
+    )
+    parser.add_argument(
+        "--save-dir",
+        metavar="DIRECTORY",
+        help="automatic save directory; defaults to QUTE_DOWNLOAD_DIR",
+    )
+    args = parser.parse_args(argv)
+    if args.save_dir and not args.auto_save:
+        parser.error("--save-dir requires --auto-save")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    qute_message("RSS Feed Find: 正在运行...")
+    print("RSS Feed Find: 正在运行...", file=sys.stderr)
+    url = args.url or os.environ.get("QUTE_URL", "")
+    if not url:
+        qute_message("RSS Feed Find: no URL supplied.", error=True)
+        print(
+            "No URL supplied; pass a URL or run as a qutebrowser userscript.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.save_as and not os.environ.get("QUTE_FIFO"):
+        print("RSS Feed Find: --save-as requires qutebrowser.", file=sys.stderr)
+        return 2
+    user_agent = os.environ.get("QUTE_USER_AGENT", "")
+    try:
+        feeds = find_feeds(url, user_agent)
+    except Exception as exc:
+        qute_message(f"RSS Feed Find: {exc}", error=True)
+        print(f"RSS Feed Find: {exc}", file=sys.stderr)
+        return 1
+
+    urls = list(dict.fromkeys(str(feed.url) for feed in feeds))
+    for feed_url in urls:
+        print(feed_url)
+    if urls:
+        try:
+            yank_urls(urls)
+        except Exception as exc:
+            qute_message(f"RSS Feed Find: clipboard write failed: {exc}", error=True)
+            print(f"RSS Feed Find: clipboard write failed: {exc}", file=sys.stderr)
+            return 1
+
+    if (args.auto_save or args.save_as) and feeds:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(lambda feed: try_download(feed, user_agent), feeds))
+        downloaded = [(feed, content) for feed, content, _ in results if content]
+        errors = [error for _, _, error in results if error]
+        if downloaded:
+            if args.save_as:
+                save_dir = tempfile.mkdtemp(prefix="qutebrowser-rss-feed-find-")
+            else:
+                save_dir = (
+                    args.save_dir
+                    or os.environ.get("QUTE_DOWNLOAD_DIR")
+                    or str(Path.home() / "Downloads")
+                )
+            output = save_feeds(
+                downloaded, os.environ.get("QUTE_TITLE") or url, save_dir
+            )
+            if args.save_as:
+                qute_command("download " + output.as_uri())
+                qute_message("RSS Feed Find: choose where to save the feed(s)")
+            else:
+                print(f"Saved: {output}", file=sys.stderr)
+                qute_message(f"RSS Feed Find: saved {output}")
+        if errors:
+            qute_message(
+                f"RSS Feed Find: {len(errors)} feed download(s) failed.",
+                error=not downloaded,
+            )
+        if not downloaded:
+            return 1
+    else:
+        qute_message(f"RSS Feed Find: found {len(urls)} feed(s).", error=not urls)
+    return 0 if urls else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
