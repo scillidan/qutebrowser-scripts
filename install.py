@@ -13,14 +13,14 @@ IS_WIN = sys.platform == "win32"
 def target_dir():
     # qutebrowser sets this for userscripts and honors it for its own config dir
     if base := os.environ.get("QUTE_CONFIG_DIR"):
-        return Path(base) / "userscripts"
+        return (Path(base) / "userscripts").resolve()
     # qutebrowser on Windows uses AppData\Roaming for config/data (not LocalAppData)
     if IS_WIN:
         base = os.environ.get("APPDATA")
         if not base:
             sys.exit("install: APPDATA is not set")
-        return Path(base) / "qutebrowser" / "config" / "userscripts"
-    return Path("~/.config/qutebrowser/userscripts").expanduser()
+        return (Path(base) / "qutebrowser" / "config" / "userscripts").resolve()
+    return Path("~/.config/qutebrowser/userscripts").expanduser().resolve()
 
 
 def is_ours(link):
@@ -46,15 +46,32 @@ def cmd_path(script):
     return script.with_suffix(script.suffix + ".cmd") if IS_WIN else None
 
 
-def cmd_content(script):
-    return f'@echo off\nuv run --script "%~dp0{script.name}" %*\n'
+def cmd_content(script, direct=False):
+    path = str(script) if direct else f"%~dp0{script.name}"
+    return f'@echo off\nuv run --script "{path}" %*\n'
 
 
-def write_cmd(src, target):
+def stub_content(script):
+    return f"@rem qutebrowser userscript shim; run {script.name}.cmd\n"
+
+
+def is_stub(path):
+    if path.is_symlink() or not path.is_file():
+        return False
+    script = resolve(path.name)
+    if script is None:
+        return False
+    try:
+        return path.read_text(encoding="ascii", errors="ignore") == stub_content(script)
+    except OSError:
+        return False
+
+
+def write_cmd(src, target, direct=False):
     cmd = cmd_path(target / src.name)
     if cmd is None or cmd.is_symlink():
         return
-    content = cmd_content(src)
+    content = cmd_content(src, direct=direct)
     if cmd.exists():
         old_content = cmd.read_text(encoding="ascii", errors="ignore")
         if old_content == content:
@@ -71,8 +88,12 @@ def remove_cmd(name, target):
     if cmd is None or not cmd.is_file() or cmd.is_symlink():
         return
     content = cmd.read_text(encoding="ascii", errors="ignore")
-    expected = cmd_content(Path(name))
-    if content in (expected, expected.replace("uv run --script ", "python ")):
+    expected = {cmd_content(Path(name))}
+    script = resolve(name)
+    if script is not None:
+        expected.add(cmd_content(script, direct=True))
+    expected |= {item.replace("uv run --script ", "python ") for item in expected}
+    if content in expected:
         cmd.unlink()
         print(f"remove: {cmd}")
     else:
@@ -123,8 +144,8 @@ def main():
         if not target.is_dir():
             return
         for f in sorted(target.iterdir(), key=lambda f: f.name.lower()):
-            if f.is_symlink() and is_ours(f):
-                print(f.name)
+            if (f.is_symlink() and is_ours(f)) or is_stub(f):
+                print(f"{f.name} -> {f}")
         return
 
     if a.action == "install":
@@ -133,24 +154,27 @@ def main():
         target.mkdir(parents=True, exist_ok=True)
         for src in files:
             dst = target / src.name
+            direct = is_stub(dst)
             if dst.is_symlink():
                 if not is_ours(dst):
                     print(f"skip (links elsewhere): {dst}")
                     continue
                 dst.unlink()  # refresh stale link
-            elif dst.exists():
+            elif dst.exists() and not direct:
                 print(f"skip (not a link): {dst}")
                 continue
-            try:
-                os.symlink(src, dst)
-            except OSError as e:
-                if getattr(e, "winerror", None) == 1314:
-                    sys.exit(
-                        "install: symlinks need Developer Mode or admin on Windows"
-                    )
-                raise
-            print(f"link: {dst} -> {src}")
-            write_cmd(src, target)
+            if not direct:
+                try:
+                    os.symlink(src, dst)
+                except OSError as e:
+                    if not (IS_WIN and getattr(e, "winerror", None) == 1314):
+                        raise
+                    # qutebrowser needs the extensionless name to look up the
+                    # script; shutil.which then resolves the .cmd shim.
+                    dst.write_text(stub_content(src), encoding="ascii")
+                    direct = True
+            write_cmd(src, target, direct=direct)
+            print(f"install: {dst.name} -> {dst}")
         return
 
     if not target.is_dir():
@@ -160,9 +184,11 @@ def main():
     if files:
         entries = [target / s.name for s in files]
     else:
-        entries = [f for f in target.iterdir() if is_ours(f)]
+        entries = [
+            f for f in target.iterdir() if (f.is_symlink() and is_ours(f)) or is_stub(f)
+        ]
     for f in sorted(set(entries)):
-        if f.is_symlink() and is_ours(f):
+        if (f.is_symlink() and is_ours(f)) or is_stub(f):
             f.unlink()
             print(f"unlink: {f}")
             remove_cmd(f.name, target)
