@@ -12,11 +12,12 @@ Config (recommended):
 Commands:
     :spawn --userscript get_cookies [--all] [--domain DOMAIN]
         [--format netscape|json|header] [--stdout] [--clipboard]
-        [--port [PORT]] [--cdp] [-o FILE]
+        [--port [PORT]] [--cdp] [--save-dir DIRECTORY] [--filename NAME]
 
 Notes:
     By default, exports cookies related to the current page's host; --all
-    exports every cookie. Files go to QUTE_DOWNLOAD_DIR unless -o is given.
+    exports every cookie. Files go to QUTE_DOWNLOAD_DIR unless --save-dir is
+    given; --filename overrides the generated filename.
     --port reads the running browser over CDP; without it, the local cookie
     database is used and content.cookies.store must be True. Exported cookies
     are login credentials and must be protected.
@@ -325,11 +326,11 @@ def main():
     )
     ap.add_argument("--cdp", action="store_true", help="alias for --port")
     ap.add_argument(
-        "-o",
-        "--output",
-        metavar="FILE",
-        help="file path or name; relative paths go to the download dir",
+        "--save-dir",
+        metavar="DIRECTORY",
+        help="save directory; defaults to QUTE_DOWNLOAD_DIR",
     )
+    ap.add_argument("--filename", metavar="NAME", help="override the filename")
     args = ap.parse_args()
 
     encrypted = partitioned = 0
@@ -380,20 +381,22 @@ def main():
             notify("no clipboard tool available", "warning")
         return 0
 
-    DL_DIR.mkdir(parents=True, exist_ok=True)
+    save_dir = (
+        Path(os.path.expandvars(args.save_dir)).expanduser()
+        if args.save_dir
+        else DL_DIR
+    )
+    save_dir.mkdir(parents=True, exist_ok=True)
     tag = "all" if domain == "*" else domain.replace("*", "_").replace("/", "_")
     ext = "json" if args.format == "json" else "txt"
-    if args.output:
-        path = Path(args.output).expanduser()
-        if not path.is_absolute():
-            path = DL_DIR / path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.suffix:
-            path = path.with_suffix("." + ext)
-    else:
-        path = DL_DIR / (
-            "cookies-" + tag + "-" + time.strftime("%Y%m%d-%H%M%S") + "." + ext
-        )
+    filename = args.filename or (
+        "cookies-" + tag + "-" + time.strftime("%Y%m%d-%H%M%S") + "." + ext
+    )
+    path = save_dir / filename
+    if path.parent != save_dir:
+        ap.error("--filename must be a filename, not a path")
+    if not path.suffix:
+        path = path.with_suffix("." + ext)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
