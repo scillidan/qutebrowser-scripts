@@ -2,40 +2,73 @@
 # /// script
 # requires-python = ">=3.12"
 # ///
-"""Save a qutebrowser screenshot with a timestamped filename.
+"""Save a qutebrowser screenshot or open it with an external viewer.
 
 Config (recommended):
     config.bind(",ss", "spawn --userscript screenshot")
 
 Commands:
     :spawn --userscript screenshot
-    :spawn --userscript screenshot -o/--output '$HOME/Pictures/qutebrowser'
+    :spawn --userscript screenshot --auto-save --save-dir '$HOME/Pictures/qutebrowser'
+    :spawn --userscript screenshot --save-as
+    :spawn --userscript screenshot --open-with feh
 
 Notes:
-    Without -o/--output, uses QUTE_DOWNLOAD_DIR. The output directory supports
-    environment variables and is created automatically. Output is named
-    screenshot-<unix-timestamp>.png; captures within the same second overwrite
-    the same file because the qutebrowser command uses --force.
+    Automatic saving is the default; --auto-save makes that choice explicit.
+    --save-as captures a temporary file and opens qutebrowser's native save-as
+    flow, initially suggesting QUTE_DOWNLOAD_DIR. --open-with saves first, then
+    starts the named viewer from PATH after the screenshot command. Without
+    --save-dir, automatic saving uses
+    QUTE_DOWNLOAD_DIR. The output directory supports environment variables and
+    is created automatically. Output is named screenshot-<unix-timestamp>.png;
+    captures within the same second overwrite the same file because the
+    qutebrowser command uses --force.
 """
 
 import argparse
 import os
 import shlex
+import shutil
+import tempfile
 import time
+from pathlib import Path
 
 parser = argparse.ArgumentParser()
-parser.add_argument("-o", "--output", metavar="DIRECTORY", help="save directory")
+parser.add_argument("--save-dir", metavar="DIRECTORY", help="automatic save directory")
+action = parser.add_mutually_exclusive_group()
+action.add_argument(
+    "--auto-save", action="store_true", help="save automatically (the default)"
+)
+action.add_argument(
+    "--save-as", action="store_true", help="ask where to save with qutebrowser"
+)
+action.add_argument(
+    "--open-with", metavar="COMMAND", help="save, then open with a viewer on PATH"
+)
 args = parser.parse_args()
+if args.save_as and args.save_dir:
+    parser.error("--save-dir cannot be combined with --save-as")
+viewer = shutil.which(args.open_with) if args.open_with else None
+if args.open_with and not viewer:
+    parser.error(f"viewer not found on PATH: {args.open_with}")
 
-download_dir = os.path.expandvars(args.output or os.environ["QUTE_DOWNLOAD_DIR"])
+if args.save_as:
+    download_dir = tempfile.mkdtemp(prefix="qutebrowser-screenshot-")
+else:
+    download_dir = os.path.expandvars(args.save_dir or os.environ["QUTE_DOWNLOAD_DIR"])
 os.makedirs(download_dir, exist_ok=True)
 filename = os.path.join(download_dir, f"screenshot-{int(time.time())}.png")
 
-message = f"Screenshot saved: {filename}"
+commands = [f"screenshot --force {shlex.quote(filename)}"]
+if viewer:
+    commands.append(f"spawn --detach {shlex.quote(viewer)} {shlex.quote(filename)}")
+if args.save_as:
+    commands.append(f"download {Path(filename).resolve().as_uri()}")
+    message = "Screenshot ready; choose where to save it"
+else:
+    message = f"Screenshot saved: {filename}"
+commands.append(f"message-info {shlex.quote(message)}")
 # shortcut: ;; may report success after a screenshot error, upgrade if qutebrowser
 # adds a screenshot completion callback.
-cmd = (
-    f"screenshot --force {shlex.quote(filename)} ;; message-info {shlex.quote(message)}"
-)
 with open(os.environ["QUTE_FIFO"], "a", encoding="utf-8") as fifo:
-    fifo.write(cmd + "\n")
+    fifo.write(" ;; ".join(commands) + "\n")
