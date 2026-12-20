@@ -3,27 +3,55 @@
 # requires-python = ">=3.12"
 # dependencies = ["markdownify"]
 # ///
-"""Copy a qutebrowser selection or page element to the clipboard as Markdown.
+"""Save a qutebrowser selection or page element as Markdown.
 
 Config (recommended):
-    config.bind(",ym", "spawn --userscript yank_select_as_markdown")
+    config.bind(",ym", "spawn --userscript yank_select_as_markdown --yank")
 
 Commands:
     :spawn --userscript yank_select_as_markdown
+    :spawn --userscript yank_select_as_markdown --yank
+    :spawn --userscript yank_select_as_markdown --save-as
+    :spawn --userscript yank_select_as_markdown --save-dir '$HOME/Documents'
 
 Notes:
-    With a selection, converts it to Markdown; otherwise, prompts for an
-    element with hints. Uses markdownify, with pandoc as a fallback.
+    Automatic saving is the default and uses QUTE_DOWNLOAD_DIR unless
+    --save-dir redirects it. --save-as opens qutebrowser's native save prompt;
+    --yank copies to the clipboard without saving. With a selection, converts
+    it to Markdown; otherwise, prompts for an element with hints. Uses
+    markdownify, with pandoc as a fallback.
 """
 
+import argparse
 import ctypes
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
 import time
 from ctypes import wintypes
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+action = parser.add_mutually_exclusive_group()
+action.add_argument(
+    "--auto-save", action="store_true", help="save automatically (the default)"
+)
+action.add_argument(
+    "--save-as", action="store_true", help="ask where to save with qutebrowser"
+)
+action.add_argument("--yank", action="store_true", help="copy without saving")
+parser.add_argument(
+    "--save-dir",
+    metavar="DIRECTORY",
+    help="automatic save directory; defaults to QUTE_DOWNLOAD_DIR",
+)
+parser.add_argument("--rich", action="store_true", help=argparse.SUPPRESS)
+args = parser.parse_args()
+if args.save_dir and (args.save_as or args.yank):
+    parser.error("--save-dir requires automatic saving")
 
 html = os.environ.get("QUTE_SELECTED_HTML", "")
 text = os.environ.get("QUTE_SELECTED_TEXT", "")
@@ -129,6 +157,30 @@ def html_to_md(html_src):
         return r.stdout
 
 
+def emit_markdown(src):
+    if args.yank:
+        clip(src)
+        fifo_msg("message-info", f"selected markdown copied ({len(src)} chars)")
+        return
+    if args.save_as:
+        directory = Path(tempfile.mkdtemp(prefix="qutebrowser-markdown-"))
+    else:
+        save_dir = args.save_dir or os.environ.get("QUTE_DOWNLOAD_DIR", "~/Downloads")
+        directory = Path(os.path.expandvars(save_dir)).expanduser()
+    directory.mkdir(parents=True, exist_ok=True)
+    filename = f"selection-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.md"
+    path = directory / filename
+    path.write_text(src, encoding="utf-8")
+    if args.save_as:
+        if not fifo:
+            raise RuntimeError("--save-as requires qutebrowser")
+        with open(fifo, "a", encoding="utf-8") as f:
+            f.write("download " + path.resolve().as_uri() + "\n")
+        fifo_msg("message-info", "choose where to save the Markdown")
+    else:
+        fifo_msg("message-info", f"selected markdown saved: {path}")
+
+
 def decode_cf_html(b):
     m = re.search(rb"<!--StartFragment-->([\s\S]*?)<!--EndFragment-->", b)
     if m:
@@ -221,13 +273,15 @@ def rich_mode():
         fifo_msg("message-error", "yank_select_as_markdown: no rich text on clipboard")
         sys.exit(0)
     try:
-        clip(src)
-        fifo_msg("message-info", f"selected markdown copied ({len(src)} chars)")
+        emit_markdown(src)
     except Exception as e:
         fifo_msg("message-error", f"yank_select_as_markdown: {e}")
 
 
-if "--rich" in sys.argv:
+forwarded = shlex.join(arg for arg in sys.argv[1:] if arg != "--rich")
+forwarded = " " + forwarded if forwarded else ""
+
+if args.rich:
     rich_mode()
     sys.exit(0)
 
@@ -239,13 +293,19 @@ if mode == "command":
             with open(fifo, "a", encoding="utf-8") as f:
                 f.write(
                     "debug-webaction Copy ;; "
-                    "spawn --userscript yank_select_as_markdown --rich\n"
+                    "spawn --userscript yank_select_as_markdown --rich"
+                    + forwarded
+                    + "\n"
                 )
     else:
         # nothing selected yet: let the user pick an element via hints
         if fifo:
             with open(fifo, "a", encoding="utf-8") as f:
-                f.write("hint elements userscript yank_select_as_markdown\n")
+                f.write(
+                    "hint elements userscript yank_select_as_markdown"
+                    + forwarded
+                    + "\n"
+                )
     sys.exit(0)
 
 # hints mode: convert the picked element
@@ -256,7 +316,6 @@ if not src:
 if html:
     src = html_to_md(html)
 try:
-    clip(src)
-    fifo_msg("message-info", f"selected markdown copied ({len(src)} chars)")
+    emit_markdown(src)
 except Exception as e:
     fifo_msg("message-error", f"yank_select_as_markdown: {e}")
