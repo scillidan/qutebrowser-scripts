@@ -1,3 +1,4 @@
+import http.client
 import importlib.machinery
 import importlib.util
 import json
@@ -32,6 +33,10 @@ class NativeWebUITest(unittest.TestCase):
         self.assertEqual(3, html.count("data-theme-choice="))
         self.assertIn('data-control-row="capture"', html)
         self.assertNotIn("Search image", html)
+        close_handler = html.split("$('close').onclick=", 1)[1].split("\n", 1)[0]
+        self.assertNotIn("confirm(", close_handler)
+        self.assertIn("events.onerror=backendLost", html)
+        self.assertIn("background process has stopped", html)
 
     def test_close_stops_service_and_closes_calling_tab(self):
         module = load("image_catch")
@@ -77,6 +82,36 @@ class WebUIHeartbeatTest(unittest.TestCase):
         thread.join(2)
         self.assertFalse(watchdog.is_alive())
         self.assertFalse(thread.is_alive())
+
+    def test_service_stops_soon_after_last_webui_disconnects(self):
+        module = load("image_catch")
+        store = module.Store()
+        context = module.Context("https://example.test", "", "Example", str(ROOT))
+        store.add_context(context)
+        server = module.ImageHTTPServer(("127.0.0.1", 0), store, "secret")
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        server.tab_timeout = 60
+        server.disconnect_timeout = 0.05
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        watchdog = threading.Thread(
+            target=module.watch_webui_tabs, args=(server,), daemon=True
+        )
+        watchdog.start()
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+        self.addCleanup(connection.close)
+        connection.request("GET", f"/api/events?ctx={context.id}&token=secret")
+        response = connection.getresponse()
+        self.assertEqual(200, response.status)
+        self.assertEqual(b": keepalive\n", response.readline())
+        response.close()
+        connection.close()
+        watchdog.join(3)
+        thread.join(2)
+        self.assertFalse(watchdog.is_alive())
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(0, server.webui_connections)
 
 
 if __name__ == "__main__":

@@ -18,8 +18,9 @@ Commands:
 Notes:
     --webui starts a loopback-only local server and opens the native, embedded
     WebUI in a new tab. Without it, the script prints CLI help instead. The
-    service stops jobs and exits after all WebUI tabs have been closed for 90
-    seconds; normal tab-close commands need no special guard.
+    service stops jobs and exits about 2 seconds after the last WebUI tab
+    disconnects, with a 90-second startup timeout; normal tab-close commands
+    need no special guard.
     Downloads use QUTE_DOWNLOAD_DIR unless --save-dir is given, falling back
     to ~/Downloads. Paths expand environment variables and ~. QUTE_CDP_PORT
     overrides CDP port 9222; IMAGE_CATCH_STATE_DIR overrides the state
@@ -70,6 +71,7 @@ MAX_IMAGE = 200 * 1024 * 1024
 MAX_PREVIEW = 40 * 1024 * 1024
 PROBE_BYTES = 512 * 1024
 TAB_TIMEOUT = 90.0
+TAB_DISCONNECT_TIMEOUT = 2.0
 IMAGE_EXTENSIONS = {
     ".jpg": "jpg",
     ".jpeg": "jpg",
@@ -1408,7 +1410,7 @@ footer { margin-top: 25px; color: var(--muted); font-size: 11px; }
 <div id="status" class="muted" role="status"></div></header>
 <main><div id="grid" class="grid"></div><div id="results-summary" class="loading"></div><h2>download jobs</h2><div id="jobs"></div><footer>Local previews; up to 500 images and 200 MiB per file. Conversion keeps the first animation frame. Verify image copyrights and permissions.</footer></main></div>
 <script>
-const TOKEN=__TOKEN__,CTX=__CTX__,$=id=>document.getElementById(id);let state={images:[],jobs:[]},selected=new Set(),filtered=[];
+const TOKEN=__TOKEN__,CTX=__CTX__,$=id=>document.getElementById(id);let state={images:[],jobs:[]},selected=new Set(),filtered=[],offline=false,stopping=false;
 const themeMedia=window.matchMedia?window.matchMedia('(prefers-color-scheme: dark)'):null;let theme='light';try{theme=localStorage.getItem('imageCatchTheme')||'light'}catch(e){}
 function applyTheme(){if(!['system','light','dark'].includes(theme))theme='light';const resolved=theme==='system'?(themeMedia&&themeMedia.matches?'dark':'light'):theme;document.documentElement.dataset.theme=resolved;for(const button of document.querySelectorAll('[data-theme-choice]')){const active=button.dataset.themeChoice===theme;button.setAttribute('aria-pressed',String(active));button.textContent=button.dataset.themeChoice+(active?' [x]':' [ ]')}}
 function setTheme(value){theme=value;try{localStorage.setItem('imageCatchTheme',theme)}catch(e){}applyTheme()}
@@ -1416,6 +1418,7 @@ for(const button of document.querySelectorAll('[data-theme-choice]'))button.oncl
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function api(path,data={},method='POST'){const r=await fetch(path,{method,headers:{'Content-Type':'application/json','X-Image-Catch-Token':TOKEN},body:method==='POST'?JSON.stringify({...data,ctx:CTX}):undefined});const j=await r.json().catch(()=>({ok:false,error:'Invalid response'}));if(!r.ok||j.ok===false)throw new Error(j.error||r.statusText);return j}
 function say(t,error=false){$('status').textContent=t||'';$('status').className=error?'error':'muted'}
+function backendLost(){if(offline||stopping)return;offline=true;clearInterval(poll);events.close();const message='Image Catch background process has stopped. Active downloads have ended; close this tab and restart the userscript.';say(message,true);alert(message)}
 function fmt(n){if(!n)return'Unknown';const u=['B','KiB','MiB'];let i=0;while(n>=1024&&i<2){n/=1024;i++}return n.toFixed(i?1:0)+' '+u[i]}
 function filteredImages(){const q=$('query').value.toLowerCase(),minw=+$('minw').value||0,minh=+$('minh').value||0,type=$('type').value,shape=$('shape').value,sort=$('sort').value;let a=state.images.filter(x=>x.width>=minw&&x.height>=minh&&(!type||x.kind===type)&&(!q||(x.url+' '+x.alt).toLowerCase().includes(q))&&(!shape||(shape==='square'?Math.abs(x.width-x.height)<Math.max(2,Math.max(x.width,x.height)*.05):shape==='wide'?x.width>x.height:x.height>x.width)));a.sort((x,y)=>sort==='pixels'?y.width*y.height-x.width*x.height:sort==='size'?y.size-x.size:sort==='url'?x.url.localeCompare(y.url):x.position-y.position);return a}
 function fileName(x){if(x.url.startsWith('data:'))return x.alt||'inline-image.'+x.kind;try{const name=decodeURIComponent(new URL(x.url).pathname.split('/').pop());return name||x.alt||x.id+'.'+x.kind}catch(e){return x.alt||x.id+'.'+x.kind}}
@@ -1429,7 +1432,7 @@ function render(){const c=state.context;if(c){$('page-title').textContent=c.titl
 function toggle(id,value){value?selected.add(id):selected.delete(id);render()}
 async function copyUrl(id){const item=state.images.find(x=>x.id===id);if(!item)return;try{await navigator.clipboard.writeText(item.url);say('URL copied')}catch(e){say(e.message,true)}}
 function openUrl(id){const item=state.images.find(x=>x.id===id);if(item)window.open(`/image?ctx=${encodeURIComponent(CTX)}&id=${id}&token=${encodeURIComponent(TOKEN)}`,'_blank','noopener')}
-async function refresh(){try{state=await api('/api/state?ctx='+encodeURIComponent(CTX),{},'GET');render()}catch(e){say(e.message,true)}}
+async function refresh(){try{state=await api('/api/state?ctx='+encodeURIComponent(CTX),{},'GET');render()}catch(e){if(e instanceof TypeError)backendLost();else say(e.message,true)}}
 async function scan(mode){for(const id of['scan','scroll','reload'])$(id).disabled=true;say(mode==='reload'?'Reloading the original page and listening for image requests...':mode==='scroll'?'Scrolling the original page to trigger lazy loading...':'Enumerating DOM, CSS, and Performance images...');try{if(mode==='reload')selected.clear();const r=await api('/api/scan',{reload:mode==='reload',scroll:mode==='scroll',wait:5});say((r.cdp.ok?'Scan complete.':r.cdp.error)+' Total: '+r.total+'.');await refresh();if(!r.cdp.ok||state.images.length)await api('/api/probe',{})}catch(e){say(e.message,true)}finally{for(const id of['scan','scroll','reload'])$(id).disabled=false}}
 async function start(mode,ids=null){ids=ids||[...selected];if(!ids.length)return say('Select at least one image first',true);try{await api('/api/download',{ids,mode,convert:$('convert').value,folder:$('folder').value});say('Job started');await refresh()}catch(e){say(e.message,true)}}
 function one(id){start('files',[id])}
@@ -1438,8 +1441,9 @@ $('scan').onclick=()=>scan('scan');$('scroll').onclick=()=>scan('scroll');$('rel
 $('all').onclick=()=>{filtered.forEach(x=>selected.add(x.id));render()};$('none').onclick=()=>{selected.clear();render()};$('download').onclick=()=>start('files');$('download-all').onclick=()=>start('files',filtered.map(x=>x.id));$('zip').onclick=()=>start('zip');
 for(const id of['query','minw','minh','type','shape','sort'])$(id).oninput=render;
 $('add').onclick=async()=>{const url=$('manual').value.trim();if(!url)return;try{await api('/api/manual',{url});$('manual').value='';await refresh()}catch(e){say(e.message,true)}};$('manual').onkeydown=e=>{if(e.key==='Enter')$('add').click()};
-$('close').onclick=async()=>{if(!confirm('Stop all jobs, shut down Image Catch, and close this tab?'))return;try{await api('/api/shutdown',{close:true});clearInterval(poll);window.close();say('Service stopped. If this tab remains open, run :tab-close.')}catch(e){say(e.message,true)}};
+$('close').onclick=async()=>{stopping=true;try{await api('/api/shutdown',{close:true});clearInterval(poll);events.close();window.close();say('Service stopped. If this tab remains open, run :tab-close.')}catch(e){stopping=false;say(e.message,true)}};
 let resizeTimer;window.addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(render,100)});
+const events=new EventSource('/api/events?ctx='+encodeURIComponent(CTX)+'&token='+encodeURIComponent(TOKEN));events.onerror=backendLost;
 refresh().then(()=>scan('scan'));const poll=setInterval(refresh,2000);
 </script></body></html>"""
 
@@ -1453,12 +1457,25 @@ class ImageHTTPServer(ThreadingHTTPServer):
         self.token = token
         self.last_seen = time.monotonic()
         self.tab_timeout = TAB_TIMEOUT
+        self.disconnect_timeout = TAB_DISCONNECT_TIMEOUT
+        self.connection_lock = threading.Lock()
+        self.webui_connections = 0
+        self.disconnected_at: float | None = None
         super().__init__(address, ImageHandler)
 
 
 def watch_webui_tabs(server: ImageHTTPServer) -> None:
     while True:
-        remaining = server.tab_timeout - (time.monotonic() - server.last_seen)
+        with server.connection_lock:
+            connected = server.webui_connections > 0
+            disconnected_at = server.disconnected_at
+        now = time.monotonic()
+        if connected:
+            remaining = 1.0
+        elif disconnected_at is not None:
+            remaining = server.disconnect_timeout - (now - disconnected_at)
+        else:
+            remaining = server.tab_timeout - (now - server.last_seen)
         if remaining <= 0:
             log("WebUI heartbeat expired; shutting down")
             server.shutdown()
@@ -1531,6 +1548,41 @@ class ImageHandler(BaseHTTPRequestHandler):
                 self.send_data(200, page.encode("utf-8"), "text/html; charset=utf-8")
             except ValueError as exc:
                 self.send_json({"ok": False, "error": str(exc)}, 404)
+            return
+        if parsed.path == "/api/events":
+            if not secrets.compare_digest(
+                params.get("token", [""])[0], self.server.token
+            ):
+                self.send_json(
+                    {"ok": False, "error": "Invalid local access token"}, 403
+                )
+                return
+            try:
+                self.server.store.context(params.get("ctx", [""])[0])
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, 404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            with self.server.connection_lock:
+                self.server.webui_connections += 1
+                self.server.disconnected_at = None
+            try:
+                while True:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    time.sleep(1)
+            except OSError:
+                pass
+            finally:
+                with self.server.connection_lock:
+                    self.server.webui_connections -= 1
+                    if self.server.webui_connections == 0:
+                        self.server.disconnected_at = time.monotonic()
             return
         if parsed.path == "/image":
             if not secrets.compare_digest(
