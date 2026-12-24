@@ -1,4 +1,6 @@
-__pycache__/
 *.pyc
-.skillshare/
+.agents/
 .kimi-design/
+.skillshare/
+__pycache__/
+skills-lock.json
