@@ -1,0 +1,227 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Detect website technologies with wappalyzer and show an aligned TSV table.
+
+Install wappalyzer separately (not a PEP 723 dependency):
+    uv tool install -U wappalyzer
+
+Config (recommended):
+    config.bind(",wp", "spawn --userscript wappalyzer")
+
+Commands:
+    :spawn --userscript wappalyzer
+    uv run --script userscripts/wappalyzer https://example.com
+
+Shows a running message immediately via qutebrowser IPC (QUTE_FIFO on Windows
+only runs after exit), then opens a result tab with an aligned TSV table
+(columns: Categories, Technology, Version, Confidence) in a light theme.
+`Alt+t` or the page button toggles dark/light. Text selection is left to the
+user (for example with native caret mode `v` then `y`). The TSV is also printed
+to stdout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import urlparse
+
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+COLUMNS = ("Categories", "Technology", "Version", "Confidence")
+
+
+def qute_fifo_write(command: str) -> None:
+    fifo = os.environ.get("QUTE_FIFO")
+    if fifo:
+        with open(fifo, "a", encoding="utf-8") as handle:
+            handle.write(command + "\n")
+
+
+def qute_message(text: str, error: bool = False) -> None:
+    # No json.dumps here: qutebrowser's lexer keeps real newlines/tabs inside
+    # double quotes but treats the literal characters \n as plain text.
+    clean = text.replace(";;", "; ;").replace("\\", "\\\\").replace('"', '\\"')
+    command = f'{"message-error" if error else "message-info"} "{clean}"'
+    if os.environ.get("QUTE_FIFO"):
+        proc = subprocess.run(
+            ["qutebrowser", ":" + command],
+            capture_output=True,
+            timeout=20,
+            creationflags=NO_WINDOW,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return
+    qute_fifo_write(command)
+
+
+def clean_cell(value: object) -> str:
+    return " ".join(str(value or "").split())
+
+
+def format_table(techs: dict) -> str:
+    rows = []
+    for name, info in techs.items():
+        if not isinstance(info, dict):
+            continue
+        categories = sorted(str(c) for c in info.get("categories") or [])
+        conf = info.get("confidence")
+        rows.append(
+            (
+                clean_cell(", ".join(categories)),
+                clean_cell(name),
+                clean_cell(info.get("version")),
+                "" if conf is None else clean_cell(conf),
+            )
+        )
+    rows.sort(key=lambda r: (r[0].lower(), r[1].lower()))
+    all_rows = [COLUMNS, *rows]
+    widths = [max(len(r[i]) for r in all_rows) for i in range(3)]
+    return "\n".join(
+        f"{r[0]:<{widths[0]}}\t{r[1]:<{widths[1]}}\t{r[2]:<{widths[2]}}\t{r[3]}"
+        for r in all_rows
+    )
+
+
+def qute_ipc(command: str) -> bool:
+    proc = subprocess.run(
+        ["qutebrowser", ":" + command],
+        capture_output=True,
+        timeout=20,
+        creationflags=NO_WINDOW,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def write_report(table: str, url: str) -> Path:
+    base = Path(os.environ.get("QUTE_DATA_DIR") or tempfile.gettempdir())
+    out = base / "wappalyzer" / "result.html"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    page = (
+        '<!doctype html><meta charset="utf-8">'
+        f"<title>Wappalyzer - {html.escape(url)}</title>"
+        "<style>"
+        ":root{color-scheme:light;background:#fff;color:#111}"
+        ":root.dark{color-scheme:dark;background:#111;color:#eee}"
+        "body{margin:0;padding:16px;"
+        "font:14px Consolas,'DejaVu Sans Mono','Liberation Mono',monospace}"
+        "pre{margin:0;white-space:pre;tab-size:8;line-height:1.4}"
+        ".hint{color:#888;font-size:12px;margin-bottom:10px}"
+        "button{margin-left:12px;font:inherit;font-size:12px;cursor:pointer}"
+        "</style>"
+        '<div class="hint">Alt+t: toggle theme'
+        '<button id="theme" type="button">Light</button></div>'
+        f'<pre id="t">{html.escape(table)}</pre>'
+        "<script>\n"
+        'const btn = document.getElementById("theme");\n'
+        "function toggleTheme() {\n"
+        '    const dark = document.documentElement.classList.toggle("dark");\n'
+        '    btn.textContent = dark ? "Dark" : "Light";\n'
+        "}\n"
+        'btn.addEventListener("click", toggleTheme);\n'
+        'document.addEventListener("keydown", e => {\n'
+        '    if (e.altKey && !e.ctrlKey && e.key.toLowerCase() === "t") {\n'
+        "        e.preventDefault();\n"
+        "        toggleTheme();\n"
+        "    }\n"
+        "});\n"
+        "</script>"
+    )
+    out.write_text(page, encoding="utf-8")
+    return out
+
+
+def show_in_tab(table: str, url: str) -> None:
+    uri = write_report(table, url).as_uri() + f"?ts={time.time():.0f}"
+    if not qute_ipc("open -t " + uri):
+        qute_message(table)
+
+
+def extract_techs(data: object, url: str) -> dict:
+    if not isinstance(data, dict):
+        return {}
+    if isinstance(data.get(url), dict):
+        return data[url]
+    # wappalyzer may key the result by a redirected URL.
+    merged = {}
+    for value in data.values():
+        if isinstance(value, dict):
+            merged.update(value)
+    return merged
+
+
+def scan(url: str, scan_type: str) -> dict:
+    proc = subprocess.run(
+        ["wappalyzer", "-i", url, "--scan-type", scan_type, "-oJ"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=180,
+        creationflags=NO_WINDOW,
+        check=False,
+    )
+    stdout = proc.stdout.strip()
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError:
+        start = stdout.find("{")
+        if start == -1:
+            detail = proc.stderr.strip().splitlines()[-3:]
+            raise RuntimeError(
+                "wappalyzer scan failed: " + " | ".join(detail)
+            ) from None
+        data = json.loads(stdout[start:])
+    return extract_techs(data, url)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("url", nargs="?", help="page URL; defaults to QUTE_URL")
+    parser.add_argument(
+        "--scan-type",
+        choices=("fast", "balanced", "full"),
+        default="full",
+        help="wappalyzer scan type (default: full)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    url = args.url or os.environ.get("QUTE_URL", "")
+    if not url:
+        qute_message("Wappalyzer: no URL supplied.", error=True)
+        return 2
+
+    host = urlparse(url).netloc or url
+    running = f"Wappalyzer: scanning {host} ({args.scan_type})..."
+    print(running, file=sys.stderr, flush=True)
+    qute_message(running)
+
+    try:
+        techs = scan(url, args.scan_type)
+    except Exception as exc:
+        qute_message(f"Wappalyzer: {exc}", error=True)
+        print(f"Wappalyzer: {exc}", file=sys.stderr)
+        return 1
+
+    table = format_table(techs)
+    print(table)
+    show_in_tab(table, url)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
