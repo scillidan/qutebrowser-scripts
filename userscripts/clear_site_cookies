@@ -5,24 +5,22 @@
 # ///
 """Delete cookies for the current site (page host, its domain cookies, its path).
 
+Config (recommended):
+    c.qt.args.append("remote-debugging-port=9222")
+    config.bind(",csc", "spawn --userscript clear_site_cookies")
+
+Commands:
     :spawn --userscript clear_site_cookies
-    c.qt.args = ["remote-debugging-port=9222"]
 
-A running qutebrowser keeps the cookie database open and its cookies in memory,
-so deleting from the file on disk does not stick: the browser writes them back
-on exit. Cookies are deleted through its DevTools protocol instead, the same
-way get_cookies reads them.
-
-Environment:
-    QUTE_URL                current page URL (set by qutebrowser)
-    QUTE_FIFO               command FIFO / command file
-    QUTE_DATA_DIR           qutebrowser data directory
-    SITE_COOKIE_DB          override cookie DB path
-    SITE_COOKIE_WHITELIST   override whitelist path
-
-Whitelist: one host per line in <data dir>/site_cookie_whitelist.txt; blank
-lines and # comments are ignored, a leading dot or *. is accepted. A
-whitelisted host also protects its subdomains.
+Notes:
+    Cookies are deleted through qutebrowser's DevTools protocol (QUTE_CDP_PORT,
+    default 9222), because a running browser writes its in-memory cookies back
+    over direct database edits on exit. If no browser answers on CDP, the
+    cookie database is edited directly as a fallback. Whitelist: one host per
+    line in <data dir>/site_cookie_whitelist.txt; blank lines and # comments
+    are ignored, a leading dot or *. is accepted, and a whitelisted host also
+    protects its subdomains. SITE_COOKIE_DB and SITE_COOKIE_WHITELIST override
+    the default cookie database and whitelist paths.
 """
 
 import contextlib
