@@ -1,0 +1,250 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["websocket-client>=1.8,<2"]
+# ///
+"""Delete cookies for the current site (page host, its domain cookies, its path).
+
+    :spawn --userscript clear_site_cookies
+    c.qt.args = ["remote-debugging-port=9222"]
+
+A running qutebrowser keeps the cookie database open and its cookies in memory,
+so deleting from the file on disk does not stick: the browser writes them back
+on exit. Cookies are deleted through its DevTools protocol instead, the same
+way get_cookies reads them.
+
+Environment:
+    QUTE_URL                current page URL (set by qutebrowser)
+    QUTE_FIFO               command FIFO / command file
+    QUTE_DATA_DIR           qutebrowser data directory
+    SITE_COOKIE_DB          override cookie DB path
+    SITE_COOKIE_WHITELIST   override whitelist path
+
+Whitelist: one host per line in <data dir>/site_cookie_whitelist.txt; blank
+lines and # comments are ignored, a leading dot or *. is accepted. A
+whitelisted host also protects its subdomains.
+"""
+
+import contextlib
+import json
+import os
+import sqlite3
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+DEFAULT_PORT = "9222"
+
+
+def default_data_dir() -> Path:
+    if data := os.environ.get("QUTE_DATA_DIR"):
+        return Path(data)
+    if appdata := os.environ.get("APPDATA"):
+        return Path(appdata) / "qutebrowser" / "data"
+    if home := os.environ.get("HOME"):
+        return Path(home) / ".local/share/qutebrowser"
+    return Path.home() / ".local/share/qutebrowser"
+
+
+DATA_DIR = default_data_dir()
+WHITELIST = Path(
+    os.environ.get("SITE_COOKIE_WHITELIST", DATA_DIR / "site_cookie_whitelist.txt")
+)
+COOKIE_DB = Path(os.environ.get("SITE_COOKIE_DB", DATA_DIR / "webengine" / "Cookies"))
+FIFO = os.environ.get("QUTE_FIFO")
+URL = os.environ.get("QUTE_URL", "")
+
+
+def send(command: str) -> None:
+    if FIFO:
+        with open(FIFO, "a", encoding="utf-8") as fifo:
+            fifo.write(command + "\n")
+    else:
+        print(command)
+
+
+def info(text: str) -> None:
+    send("message-info " + json.dumps(text))
+
+
+def warn(text: str) -> None:
+    send("message-warning " + json.dumps(text))
+
+
+def under_domain(host: str, parent: str) -> bool:
+    """True if `host` equals `parent` or is one of its subdomains."""
+    host = host.lstrip(".").lower()
+    parent = parent.lstrip("*.").lower()
+    return (
+        bool(host) and bool(parent) and (host == parent or host.endswith("." + parent))
+    )
+
+
+def domain_applies(cookie_host: str, page_host: str) -> bool:
+    """True if a cookie's domain can apply to the current page.
+
+    Covers host-only cookies on the same host, cookies on subdomains, and
+    domain cookies set by a parent (e.g. '.bilibili.com' on 'www.bilibili.com').
+    Sibling subdomains are excluded: their cookies are not sent to this page.
+    """
+    key = cookie_host.lstrip(".").lower()
+    host = page_host.lower()
+    return bool(key) and (
+        key == host or key.endswith("." + host) or host.endswith("." + key)
+    )
+
+
+def path_matches(cookie_path: str, current_path: str) -> bool:
+    """RFC 6265 path visibility, plus cookies scoped below the current path."""
+    cpath = cookie_path or "/"
+    if not cpath.startswith("/"):
+        cpath = "/" + cpath
+    cur = current_path or "/"
+    if cpath == cur:
+        return True
+    # A cookie scoped to this path's subpaths.
+    if cpath.startswith(cur) and (cur.endswith("/") or cpath[len(cur)] == "/"):
+        return True
+    # A parent cookie that is visible on the current page.
+    return cur.startswith(cpath) and (cpath.endswith("/") or cur[len(cpath)] == "/")
+
+
+def read_whitelist() -> list[str]:
+    try:
+        lines = WHITELIST.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    return [
+        entry.lstrip("*.").lower()
+        for line in lines
+        if (entry := line.strip()) and not entry.startswith("#")
+    ]
+
+
+def cdp(port: int, method: str, params: dict | None = None) -> dict:
+    """One CDP request on any open page, the way get_cookies does it."""
+    with urllib.request.urlopen(
+        f"http://127.0.0.1:{port}/json/list", timeout=3
+    ) as resp:
+        pages = json.loads(resp.read())
+    # skip the devtools targets: they are open tabs of the inspector itself
+    pages = [p for p in pages if not str(p.get("url", "")).startswith("devtools://")]
+    if not pages:
+        raise OSError("no CDP page target")
+    from websocket import create_connection
+
+    ws = create_connection(pages[0]["webSocketDebuggerUrl"], timeout=10)
+    try:
+        ws.send(json.dumps({"id": 1, "method": method, "params": params or {}}))
+        while True:
+            msg = json.loads(ws.recv())
+            if msg.get("id") == 1:
+                break
+    finally:
+        ws.close()
+    if "error" in msg:
+        raise OSError(str(msg["error"]))
+    return msg.get("result", {})
+
+
+def cookie_url(cookie: dict) -> str:
+    """URL for Network.deleteCookies; the leading dot is part of the match."""
+    scheme = "https" if cookie.get("secure") else "http"
+    return f"{scheme}://{cookie.get('domain', '')}{cookie.get('path') or '/'}"
+
+
+def clean_cdp(port: int, host: str, path: str, whitelist: list[str]) -> int:
+    """Delete matching cookies from the running browser; -1 if whitelisted."""
+    if any(under_domain(host, allowed) for allowed in whitelist):
+        return -1
+
+    def matching() -> list[dict]:
+        return [
+            cookie
+            for cookie in cdp(port, "Network.getAllCookies")["cookies"]
+            if domain_applies(cookie["domain"], host)
+            and path_matches(cookie.get("path") or "/", path)
+            and not any(under_domain(cookie["domain"], a) for a in whitelist)
+        ]
+
+    targets = matching()
+    for cookie in targets:
+        params = {"name": cookie["name"], "url": cookie_url(cookie)}
+        if partition := cookie.get("partitionKey"):
+            params["partitionKey"] = {"topLevelSite": partition["topLevelSite"]}
+        cdp(port, "Network.deleteCookies", params)
+    return len(targets) - len(matching())
+
+
+def clean_file(db: Path, host: str, path: str, whitelist: list[str]) -> int:
+    """Edit the cookie DB directly when no browser answers on CDP."""
+    if any(under_domain(host, allowed) for allowed in whitelist):
+        return -1
+    con = None
+    try:
+        # sqlite3.connect raises OperationalError when another app holds the DB.
+        con = sqlite3.connect(
+            db.resolve().as_uri() + "?mode=rw",
+            uri=True,
+            timeout=1.0,
+            isolation_level=None,
+        )
+        con.execute("BEGIN IMMEDIATE")
+        rows = con.execute("SELECT rowid, host_key, path FROM cookies").fetchall()
+        targets = [
+            rowid
+            for rowid, host_key, cookie_path in rows
+            if domain_applies(host_key or "", host)
+            and path_matches(cookie_path or "/", path)
+            and not any(under_domain(host_key or "", allowed) for allowed in whitelist)
+        ]
+        if targets:
+            con.executemany(
+                "DELETE FROM cookies WHERE rowid = ?", [(i,) for i in targets]
+            )
+            con.commit()
+        return len(targets)
+    except (OSError, sqlite3.Error) as exc:
+        with contextlib.suppress(sqlite3.Error, AttributeError):
+            con.rollback()
+        # sqlite3 raises OperationalError when the DB is open in another app.
+        raise RuntimeError(str(exc)) from exc
+    finally:
+        if con is not None:
+            con.close()
+
+
+def main() -> None:
+    parts = urllib.parse.urlsplit(URL)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        warn("No HTTP(S) page to clear cookies for")
+        return
+    host = parts.hostname.lower()
+    path = parts.path or "/"
+    whitelist = read_whitelist()
+
+    port = int(os.environ.get("QUTE_CDP_PORT") or DEFAULT_PORT)
+    try:
+        count = clean_cdp(port, host, path, whitelist)
+    except OSError as exc:
+        db = next((p for p in (COOKIE_DB, DATA_DIR / "Cookies") if p.is_file()), None)
+        if db is None:
+            warn(f"Cookie store unreachable ({exc}); no DB at {COOKIE_DB}")
+            return
+        try:
+            count = clean_file(db, host, path, whitelist)
+        except (OSError, RuntimeError) as exc:
+            warn(f"Cookie DB locked by the browser ({exc}); try again before :quit")
+            return
+        warn(
+            f"Removed {max(count, 0)} cookie(s) from the DB, but qutebrowser is "
+            "running and will write its in-memory cookies back; restart it"
+        )
+    if count < 0:
+        info(host + " is whitelisted; nothing removed")
+    else:
+        info("Cleared " + str(count) + " cookie(s) for " + host + path)
+
+
+if __name__ == "__main__":
+    main()
