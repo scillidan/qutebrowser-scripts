@@ -7,22 +7,25 @@
 
 Config (recommended):
     config.bind(",ra", "spawn --userscript read_later add")
+    config.bind(",rw", "spawn --userscript read_later webui")
     config.bind(",rl", "spawn --userscript read_later list")
 
 Commands:
     :spawn --userscript read_later
     :spawn --userscript read_later add
-    :spawn --userscript read_later list [--port PORT]
+    :spawn --userscript read_later webui [--port PORT]
+    :spawn --userscript read_later list
     :spawn --userscript read_later stop [--port PORT]
     :spawn --userscript read_later serve [--port PORT]
 
 Notes:
     With no action, add is the default: it saves the current page to the queue
-    and closes the tab. list opens a loopback-only (127.0.0.1) local web UI in
-    a new tab, starting its server on demand; closing the list tab or
+    and closes the tab. webui opens a loopback-only (127.0.0.1) local web UI in
+    a new tab, starting its server on demand; closing the webui tab or
     navigating away stops it after a 1.5-second debounce (F5 or redirects
-    cancel it), so no background process stays running between uses. serve
-    runs the server directly and is normally started automatically by list.
+    cancel it), so no background process stays running between uses. list
+    prints queued items to qutebrowser's message bar. serve runs the server
+    directly and is normally started automatically by webui.
     Port precedence: --port / -p / positional number > READ_LATER_PORT >
     default 8765. The queue is stored in QUTE_DATA_DIR/read-later.json
     (READ_LATER_QUEUE overrides it); the web UI supports opening items,
@@ -467,7 +470,7 @@ def main():
         send("tab-close")
         return
 
-    if action == "list":
+    if action == "webui":
         # A process started from an older copy of this file would keep serving
         # the old UI; replace it so F5 always shows the current design.
         if port_open(port) and not server_fresh(port):
@@ -479,6 +482,16 @@ def main():
             warn("Could not start the Read Later server on port " + str(port))
             return
         send("open -t " + shlex.quote(base_url(port)))
+        return
+
+    if action == "list":
+        items = load()
+        if not items:
+            info("Read Later queue is empty")
+        for index, item in enumerate(items, 1):
+            url = item.get("url", "")
+            title = item.get("title", "")
+            info(f"{index}. {title} - {url}" if title else f"{index}. {url}")
         return
 
     warn("Unknown action: " + action)
