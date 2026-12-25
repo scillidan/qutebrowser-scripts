@@ -138,10 +138,14 @@ CHECKS = r"""
     const h2b = heading('h2', 'Install & Setup', 500);
     article.appendChild(h2a); article.appendChild(h3a); article.appendChild(h2b);
 
-    const { panel, body, listeners, flushTimers } = run({
+    const { body, listeners, flushTimers } = run({
         hostname: 'example.com', selectors: { article }, bodyChildren: [article],
     });
-    assert(panel, 'panel should exist');
+    assert.strictEqual(body.children.find(e => e.id === 'page-toc'), undefined,
+        'panel starts closed');
+    listeners['page-toc-toggle']();
+    const panel = body.children.find(e => e.id === 'page-toc');
+    assert(panel, 'panel should exist after toggle');
     assert.strictEqual(panel.children.length, 1);
     assert.strictEqual(panel.children[0].tagName, 'UL');
 
@@ -182,7 +186,8 @@ CHECKS = r"""
     const r = run({
         hostname: 'example.com', selectors: { article }, bodyChildren: [article],
     });
-    assert(!r.panel);
+    r.listeners['page-toc-toggle']();
+    assert(!r.body.children.find(e => e.id === 'page-toc'));
 }
 
 // 3. GitHub non-README ignored; stale panels removed; h3 ids generated.
@@ -190,7 +195,9 @@ CHECKS = r"""
     const other = new El('div');
     other.appendChild(heading('h2', 'A'));
     other.appendChild(heading('h2', 'B'));
-    assert(!run({ hostname: 'github.com', bodyChildren: [other] }).panel);
+    const otherRun = run({ hostname: 'github.com', bodyChildren: [other] });
+    otherRun.listeners['page-toc-toggle']();
+    assert(!otherRun.body.children.find(e => e.id === 'page-toc'));
 
     const md = new El('article');
     const stale1 = new El('div'); stale1.id = 'qb-smart-toc';
@@ -199,14 +206,18 @@ CHECKS = r"""
     md.appendChild(heading('h2', 'A', -10, 'existing-id'));
     md.appendChild(heading('h3', 'Sub A', 300));
     md.appendChild(heading('h2', 'B', 600));
-    const { panel, body } = run({
+    const r3 = run({
         hostname: 'github.com',
         selectors: { '#readme .markdown-body': md },
         bodyChildren: [md, stale1, stale2],
     });
+    const { body, listeners } = r3;
     assert.strictEqual(stale1.parent, null);
     assert.strictEqual(stale2.parent, null);
+    assert.strictEqual(body.children.filter(e => e.id === 'page-toc').length, 0);
+    listeners['page-toc-toggle']();
     assert.strictEqual(body.children.filter(e => e.id === 'page-toc').length, 1);
+    const panel = body.children.find(e => e.id === 'page-toc');
     const links = panel._walk().filter(e => e.tagName === 'A');
     assert.deepStrictEqual(links.map(a => a.textContent), ['A', 'Sub A', 'B']);
     assert.strictEqual(links[0].getAttribute('href'), '#existing-id');
@@ -224,10 +235,12 @@ CHECKS = r"""
         const article = new El('article');
         article.appendChild(heading('h2', 'One', 0));
         article.appendChild(heading('h2', 'Two', 500));
-        const { panel } = run({
+        const r = run({
             hostname: 'example.com', selectors: { article },
             bodyChildren: [article], bg,
         });
+        r.listeners['page-toc-toggle']();
+        const panel = r.body.children.find(e => e.id === 'page-toc');
         assert.strictEqual(panel.style['--page-toc-bg'], bg);
         assert.strictEqual(panel.style['--page-toc-fg'], expectedFg, bg);
     }
