@@ -49,6 +49,7 @@ class KageWebUITest(unittest.TestCase):
                 mock.patch.object(
                     module, "run_clone", return_value="example.com"
                 ) as run,
+                mock.patch.object(module, "qute_ipc", return_value=False),
             ):
                 result = module.main(["clone", "https://example.com"])
             expected = Path(directory).resolve() / "kage_webui"
@@ -60,6 +61,32 @@ class KageWebUITest(unittest.TestCase):
             result_message = json.loads(lines[1].split(" ", 1)[1])
             self.assertIn(str(expected), result_message)
             self.assertNotIn("started", result_message.lower())
+
+    def test_clone_start_notice_runs_via_ipc_without_config_message_info(self):
+        module = load("kage_webui")
+        self.assertIn(
+            'config.bind(",kc", "spawn --userscript kage_webui clone")',
+            module.__doc__,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            fifo = Path(directory) / "fifo"
+            ipc = mock.Mock(return_value=True)
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"QUTE_DOWNLOAD_DIR": directory, "QUTE_FIFO": str(fifo)},
+                ),
+                mock.patch.object(module, "qute_ipc", ipc),
+                mock.patch.object(module, "run_clone", return_value="example.com"),
+            ):
+                self.assertEqual(0, module.main(["clone", "https://example.com"]))
+            self.assertEqual(1, ipc.call_count)
+            start_command = ipc.call_args.args[0]
+            self.assertTrue(start_command.startswith("message-info "))
+            self.assertIn("https://example.com", start_command)
+            lines = fifo.read_text("utf-8").splitlines()
+            self.assertEqual(1, len(lines))
+            self.assertIn("saved 1 of 1", lines[0])
 
     def test_clone_limits_to_the_requested_page_and_handles_ports(self):
         module = load("kage_webui")

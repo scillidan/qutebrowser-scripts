@@ -88,8 +88,24 @@ METADATA_LOCK = threading.Lock()
 _DATE_CACHE: dict[str, tuple[int, str]] = {}
 
 
-def send(command: str) -> None:
+def qute_ipc(command: str) -> bool:
+    proc = subprocess.run(
+        ["qutebrowser", ":" + command],
+        capture_output=True,
+        timeout=10,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def send(command: str, immediate: bool = False) -> None:
     fifo = os.environ.get("QUTE_FIFO")
+    # Windows QUTE_FIFO is a file executed after exit; run live start notices via IPC.
+    if immediate and fifo:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            if qute_ipc(command):
+                return
     if fifo:
         with open(fifo, "a", encoding="utf-8") as handle:
             handle.write(command + "\n")
@@ -97,9 +113,9 @@ def send(command: str) -> None:
         print(command)
 
 
-def info(text: str, error: bool = False) -> None:
+def info(text: str, error: bool = False, immediate: bool = False) -> None:
     command = "message-error " if error else "message-info "
-    send(command + json.dumps(text, ensure_ascii=False))
+    send(command + json.dumps(text, ensure_ascii=False), immediate=immediate)
 
 
 def save_root(value: str | None) -> Path:
@@ -1415,7 +1431,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             urls = [args.url or os.environ.get("QUTE_URL", "")]
         # One message listing all URLs, so qutebrowser does not overwrite earlier ones.
-        info(f"Kage: cloning {len(urls)} URL(s): " + ", ".join(urls))
+        info(
+            f"Kage: cloning {len(urls)} URL(s): " + ", ".join(urls),
+            immediate=True,
+        )
         failed = sum(not clone_one(url, root, name=args.clone_as) for url in urls)
         summary = f"Kage: saved {len(urls) - failed} of {len(urls)} in {root}"
         if failed:
