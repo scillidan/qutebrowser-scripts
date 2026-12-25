@@ -212,7 +212,7 @@ def render(items):
         )
     body = (
         f'<div class="meta"><span class="count">{len(items)} item(s)</span>'
-        '<a class="act" href="?clear=1">Clear</a></div>'
+        '<a class="act" href="?clear=1" onclick="return confirm(\'Clear the reading list?\')">Clear</a></div>'  # noqa: E501
     )
     if rows:
         body += "<ul>" + rows + "</ul>"
