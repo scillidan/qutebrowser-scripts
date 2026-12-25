@@ -23,7 +23,7 @@
     let tracked = [];
     let linkRefs = [];
     let lastKey = '';
-    let hidden = false;
+    let hidden = true;
     let refreshTimer = null;
     let posTimer = null;
 
