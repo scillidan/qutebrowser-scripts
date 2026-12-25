@@ -1,0 +1,1452 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+# Embedded browser JavaScript and HTML retain their original line breaks.
+# ruff: noqa: E501
+"""Clone and read offline pages with kage from qutebrowser.
+
+Config (recommended):
+    config.bind(",kc", "spawn --userscript kage_webui clone")
+    config.bind(",kl", "spawn --userscript kage_webui list")
+    config.bind(",kw", "spawn --userscript kage_webui webui")
+
+Commands:
+    :spawn --userscript kage_webui clone [URL] [--clone-as SITE_NAME] [--save-dir DIRECTORY]
+    :spawn --userscript kage_webui clone --import-file FILE [--save-dir DIRECTORY]
+    :spawn --userscript kage_webui clone --from-clipboard [--save-dir DIRECTORY]
+    :spawn --userscript kage_webui list [--save-dir DIRECTORY]
+    :spawn --userscript kage_webui webui [--save-dir DIRECTORY]
+
+Notes:
+    clone uses QUTE_URL when URL is omitted. Mirrors are stored in
+    <save-dir>/<site-name>, defaulting to QUTE_DOWNLOAD_DIR/kage_webui/<host>
+    (~/Downloads/kage_webui without qutebrowser). --save-dir overrides that
+    root. --clone-as chooses a different single directory name. --import-file
+    and --from-clipboard read one or more URLs, one per line, and clone them
+    sequentially. list prints site name and title.
+
+    webui opens a loopback-only UI with Clone and Clone As controls. Its local
+    service starts in the background like read_later and uses image_catch-style
+    tab connection tracking for reliable cleanup. Clone status appears in the
+    page because a detached service cannot reliably use the launcher's FIFO.
+    The Archived list shows site name, page title, page date, Update, and
+    Remove. Site names open the mirror directory; titles open the actual cloned
+    page. Selecting a mirror starts kage serve in a wrapped preview tab. Closing
+    the last WebUI/preview tab (or clicking Close) stops the service, active
+    clones, and previews. kage and Chrome/Chromium must be installed separately.
+    Every clone uses --max-pages 1 --no-resume to fetch only the requested page
+    and its assets.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import html
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
+
+HOST = "127.0.0.1"
+TAB_TIMEOUT = 90.0
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+TITLE = re.compile(r"<title\b[^>]*>(.*?)</title>", re.I | re.S)
+REF_ATTR = re.compile(r"(?:src|href)\s*=\s*[\"']([^\"']+)[\"']", re.I)
+CSS_URL = re.compile(r"url\(\s*['\"]?([^)'\"]+)['\"]?\s*\)", re.I)
+META_TAG = re.compile(r"<meta\b[^>]*>", re.I)
+TIME_TAG = re.compile(r"<time\b[^>]*\bdatetime\s*=\s*[\"']([^\"']+)[\"']", re.I)
+JSON_DATE = re.compile(r'"(?:datePublished|dateModified)"\s*:\s*"([^"]+)"', re.I)
+DATE_KEYS = (
+    "article:published_time",
+    "datepublished",
+    "date",
+    "publishdate",
+    "publish_date",
+    "pubdate",
+    "dc.date.issued",
+    "dc.date",
+    "sailthru.date",
+)
+METADATA_LOCK = threading.Lock()
+_DATE_CACHE: dict[str, tuple[int, str]] = {}
+
+
+def qute_ipc(command: str) -> bool:
+    proc = subprocess.run(
+        ["qutebrowser", ":" + command],
+        capture_output=True,
+        timeout=10,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def send(command: str, immediate: bool = False) -> None:
+    fifo = os.environ.get("QUTE_FIFO")
+    # Windows QUTE_FIFO is a file executed after exit; run live start notices via IPC.
+    if immediate and fifo:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            if qute_ipc(command):
+                return
+    if fifo:
+        with open(fifo, "a", encoding="utf-8") as handle:
+            handle.write(command + "\n")
+    else:
+        print(command)
+
+
+def info(text: str, error: bool = False, immediate: bool = False) -> None:
+    command = "message-error " if error else "message-info "
+    send(command + json.dumps(text, ensure_ascii=False), immediate=immediate)
+
+
+def save_root(value: str | None) -> Path:
+    if value:
+        return Path(os.path.expandvars(value)).expanduser().resolve()
+    base = os.environ.get("QUTE_DOWNLOAD_DIR") or str(Path.home() / "Downloads")
+    return Path(os.path.expandvars(base)).expanduser().resolve() / "kage_webui"
+
+
+def normalize_url(value: str) -> tuple[str, str]:
+    value = value.strip()
+    if not value:
+        raise ValueError("A URL is required")
+    if "://" not in value:
+        value = "https://" + value
+    parsed = urlsplit(value)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Only HTTP(S) URLs with a host are accepted")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid URL port") from exc
+    host = parsed.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    if port and not (
+        (parsed.scheme == "http" and port == 80)
+        or (parsed.scheme == "https" and port == 443)
+    ):
+        host += f":{port}"
+    return value, host
+
+
+def site_name(value: str) -> str:
+    name = value.strip()
+    invalid = set('<>:"/\\|?*')
+    if (
+        not name
+        or name in (".", "..")
+        or name != name.rstrip(" .")
+        or any(ord(char) < 32 or char in invalid for char in name)
+    ):
+        raise ValueError("Site name must be one portable directory name")
+    return name[:100]
+
+
+def default_site_name(url: str) -> str:
+    host = urlsplit(url).hostname or "site"
+    return site_name(host.replace(":", "_"))
+
+
+def parse_urls(text: str) -> list[str]:
+    urls = [line.strip() for line in text.splitlines() if line.strip()]
+    if not urls:
+        raise ValueError("No URLs found")
+    return urls
+
+
+def read_import(value: str) -> list[str]:
+    path = Path(os.path.expandvars(value)).expanduser()
+    return parse_urls(path.read_text(encoding="utf-8-sig"))
+
+
+def clipboard_text() -> str:
+    if sys.platform == "win32":
+        shell = shutil.which("powershell") or shutil.which("pwsh")
+        if not shell:
+            raise RuntimeError("PowerShell is required to read the clipboard")
+        command = [shell, "-NoProfile", "-Command", "Get-Clipboard -Raw"]
+    elif sys.platform == "darwin":
+        command = ["pbpaste"]
+    elif shutil.which("wl-paste"):
+        command = ["wl-paste", "--no-newline"]
+    elif shutil.which("xclip"):
+        command = ["xclip", "-selection", "clipboard", "-o"]
+    else:
+        raise RuntimeError("Install wl-clipboard or xclip to read the clipboard")
+    try:
+        text = subprocess.check_output(
+            command,
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            timeout=10,
+        ).strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("Could not read the clipboard") from exc
+    if not text:
+        raise ValueError("The clipboard is empty")
+    return text
+
+
+def html_files(path: Path) -> list[Path]:
+    try:
+        return [
+            candidate
+            for candidate in path.rglob("*.html")
+            if "_kage" not in candidate.relative_to(path).parts
+        ]
+    except OSError:
+        return []
+
+
+def html_details(candidate: Path, path: Path) -> dict:
+    entry = candidate.relative_to(path).as_posix()
+    try:
+        with candidate.open(encoding="utf-8", errors="replace") as handle:
+            text = handle.read(262144)
+        match = TITLE.search(text)
+        title = (
+            html.unescape(re.sub(r"\s+", " ", match.group(1))).strip() if match else ""
+        )
+    except OSError:
+        title = ""
+    return {"title": title or entry, "entry": entry}
+
+
+def load_metadata(path: Path) -> list[dict]:
+    try:
+        data = json.loads((path / ".kage-webui.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    pages = data.get("pages") if isinstance(data, dict) else None
+    if pages is None and isinstance(data, dict) and data.get("entry"):
+        pages = [data]
+    return [item for item in (pages or []) if isinstance(item, dict)]
+
+
+def write_metadata(path: Path, url: str, title: str, entry: str = "") -> None:
+    with METADATA_LOCK:
+        pages = load_metadata(path)
+        record = {"url": url, "title": title, "entry": entry}
+        for index, item in enumerate(pages):
+            if entry and item.get("entry") == entry:
+                pages[index] = record
+                break
+        else:
+            pages.append(record)
+        (path / ".kage-webui.json").write_text(
+            json.dumps({"pages": pages}, ensure_ascii=False), encoding="utf-8"
+        )
+
+
+def mark_asset_ref(
+    base: Path,
+    parent: Path,
+    ref: str,
+    referenced: set[Path],
+    queue: list[Path],
+) -> None:
+    ref = ref.strip()
+    if not ref or ref.startswith(
+        ("http:", "https:", "data:", "#", "//", "mailto:", "javascript:")
+    ):
+        return
+    clean = unquote(ref.split("#", 1)[0].split("?", 1)[0])
+    target = (parent / clean).resolve()
+    if (base / "_kage").resolve() not in target.parents or not target.is_file():
+        return
+    if target not in referenced:
+        referenced.add(target)
+        if target.suffix.lower() == ".css":
+            queue.append(target)
+
+
+def clean_unused_assets(path: Path) -> None:
+    assets_dir = path / "_kage"
+    if not assets_dir.is_dir():
+        return
+    referenced: set[Path] = set()
+    queue: list[Path] = []
+    for page in html_files(path):
+        try:
+            text = page.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for ref in REF_ATTR.findall(text) + CSS_URL.findall(text):
+            mark_asset_ref(path, page.parent, ref, referenced, queue)
+    while queue:
+        css = queue.pop()
+        try:
+            text = css.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for ref in CSS_URL.findall(text):
+            mark_asset_ref(path, css.parent, ref, referenced, queue)
+    for candidate in assets_dir.rglob("*"):
+        if candidate.is_file() and candidate.resolve() not in referenced:
+            with contextlib.suppress(OSError):
+                candidate.unlink()
+    dirs = sorted(
+        (d for d in assets_dir.rglob("*") if d.is_dir()),
+        key=lambda d: len(d.parts),
+        reverse=True,
+    )
+    for directory in dirs:
+        with contextlib.suppress(OSError):
+            directory.rmdir()
+
+
+def tag_attr(tag: str, name: str) -> str:
+    match = re.search(rf"\b{name}\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", tag, re.I)
+    return next((g for g in match.groups() if g is not None), "") if match else ""
+
+
+def format_page_date(raw: str) -> str:
+    value = html.unescape(raw).strip()
+    if not value:
+        return ""
+    dt = None
+    with contextlib.suppress(ValueError):
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if dt is None:
+        with contextlib.suppress(ValueError, TypeError):
+            dt = parsedate_to_datetime(value)
+    if dt is not None:
+        has_time = bool(re.search(r"\d{2}:\d{2}", value))
+        return dt.strftime("%Y-%m-%d %H:%M" if has_time else "%Y-%m-%d")
+    return value[:32]
+
+
+def extract_page_date(text: str) -> str:
+    metas: dict[str, str] = {}
+    for tag in META_TAG.findall(text):
+        key = (
+            tag_attr(tag, "property")
+            or tag_attr(tag, "name")
+            or tag_attr(tag, "itemprop")
+        ).lower()
+        content = tag_attr(tag, "content")
+        if key and content and key not in metas:
+            metas[key] = content
+    candidates = [metas.get(k, "") for k in DATE_KEYS]
+    candidates += [
+        metas.get(k, "")
+        for k in ("article:modified_time", "og:updated_time", "datemodified")
+    ]
+    time_tags = TIME_TAG.findall(text) + JSON_DATE.findall(text)
+    for raw in candidates + time_tags:
+        if raw.strip():
+            return format_page_date(raw)
+    return ""
+
+
+def page_date(candidate: Path) -> str:
+    try:
+        mtime = candidate.stat().st_mtime_ns
+        key = str(candidate)
+        cached = _DATE_CACHE.get(key)
+        if cached and cached[0] == mtime:
+            return cached[1]
+        with candidate.open(encoding="utf-8", errors="replace") as handle:
+            value = extract_page_date(handle.read(262144))
+    except OSError:
+        return ""
+    if len(_DATE_CACHE) > 2000:
+        _DATE_CACHE.clear()
+    _DATE_CACHE[key] = (mtime, value)
+    return value
+
+
+def archive_items(path: Path) -> list[dict]:
+    saved = load_metadata(path)
+    known = {str(item.get("entry", "")) for item in saved}
+    for candidate in html_files(path):
+        details = html_details(candidate, path)
+        if details["entry"] not in known:
+            saved.append({"url": "", **details})
+            known.add(details["entry"])
+    return [
+        {
+            "name": path.name,
+            "url": str(item.get("url", "")),
+            "title": str(item.get("title", ""))
+            or str(item.get("entry", ""))
+            or path.name,
+            "entry": str(item.get("entry", "")),
+            "date": page_date(path / str(item.get("entry", ""))),
+        }
+        for item in saved
+    ]
+
+
+def read_metadata(path: Path) -> dict:
+    items = archive_items(path)
+    return (
+        items[0]
+        if items
+        else {"name": path.name, "url": "", "title": path.name, "entry": ""}
+    )
+
+
+def kage_executable() -> str:
+    executable = shutil.which("kage")
+    if not executable:
+        raise RuntimeError("kage was not found on PATH")
+    return executable
+
+
+def spawn_kage(arguments: list[str]) -> subprocess.Popen:
+    options = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "bufsize": 1,
+    }
+    if os.name == "nt":
+        options["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+    else:
+        options["start_new_session"] = True
+    return subprocess.Popen([kage_executable(), *arguments], **options)
+
+
+def clean_output(line: str) -> str:
+    return ANSI.sub("", line).strip()[-1000:]
+
+
+def stop_process(process: subprocess.Popen) -> None:
+    if process.poll() is not None:
+        return
+    if os.name == "nt" and getattr(process, "pid", None):
+        # Kill the whole tree so headless Chrome children do not linger.
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+    elif getattr(process, "pid", None):
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+    if process.poll() is None:
+        process.terminate()
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=3)
+
+
+@dataclass
+class CloneJob:
+    id: str
+    url: str
+    host: str
+    name: str
+    status: str = "queued"
+    detail: str = "Waiting"
+    custom: bool = False
+    update: bool = False
+    created: float = field(default_factory=time.time)
+    process: subprocess.Popen | None = field(default=None, repr=False)
+
+    def public(self) -> dict:
+        return {
+            "id": self.id,
+            "url": self.url,
+            "name": self.name,
+            "status": self.status,
+            "detail": self.detail,
+        }
+
+
+def clone_process(url: str, root: Path, job: CloneJob | None = None) -> Path:
+    url, _host = normalize_url(url)
+    process = spawn_kage(
+        ["clone", url, "--max-pages", "1", "--no-resume", "--out", str(root)]
+    )
+    if job:
+        job.process = process
+    output = []
+    with process.stdout:
+        for line in process.stdout:
+            line = clean_output(line)
+            if line:
+                output.append(line)
+                if job is not None:
+                    job.detail = line
+    code = process.wait()
+    if code:
+        detail = "\n".join(output[-8:]) or f"kage clone exited with code {code}"
+        raise RuntimeError(detail)
+    # kage writes to <out>/<host without port>; locate the actual mirror folder.
+    mirrors = [
+        entry for entry in root.iterdir() if entry.is_dir() and entry.name != "_kage"
+    ]
+    if len(mirrors) != 1:
+        raise RuntimeError("kage clone did not create one expected mirror folder")
+    return mirrors[0]
+
+
+def run_clone(
+    url: str,
+    root: Path,
+    job: CloneJob | None = None,
+    name: str | None = None,
+    update: bool = False,
+) -> str:
+    url, _host = normalize_url(url)
+    custom = name is not None
+    name = site_name(name) if custom else default_site_name(url)
+    root.mkdir(parents=True, exist_ok=True)
+    target = root / name
+    if custom and target.exists() and not update:
+        raise ValueError("Site name already exists: " + name)
+    # Clone into an isolated temp dir so partial mirrors never appear in the list.
+    with tempfile.TemporaryDirectory(prefix="kage-webui-") as directory:
+        temporary = Path(directory)
+        mirror = clone_process(url, temporary, job)
+        pages = html_files(mirror)
+        entry = ""
+        title = ""
+        if pages:
+            chosen = min(
+                pages,
+                key=lambda p: (len(p.relative_to(mirror).parts), p.as_posix()),
+            )
+            details = html_details(chosen, mirror)
+            entry = details["entry"]
+            title = details["title"]
+        if target.exists():
+            shutil.copytree(str(mirror), str(target), dirs_exist_ok=True)
+        else:
+            shutil.move(str(mirror), str(target))
+    write_metadata(target, url, title, entry)
+    return name
+
+
+@dataclass
+class Preview:
+    id: str
+    host: str
+    port: int
+    process: subprocess.Popen
+    entry: str = ""
+    detail: str = "Starting kage serve"
+    close_timer: threading.Timer | None = field(default=None, repr=False)
+    last_seen: float = field(default_factory=time.monotonic, repr=False)
+
+    @property
+    def url(self) -> str:
+        return f"http://{HOST}:{self.port}/" + quote(self.entry)
+
+    def public(self) -> dict:
+        code = self.process.poll()
+        return {
+            "id": self.id,
+            "host": self.host,
+            "running": code is None,
+            "code": code,
+            "detail": self.detail,
+        }
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((HOST, 0))
+        return sock.getsockname()[1]
+
+
+def port_open(port: int) -> bool:
+    try:
+        with socket.create_connection((HOST, port), timeout=0.2):
+            return True
+    except OSError:
+        return False
+
+
+class App:
+    def __init__(self, root: Path):
+        self.root = root
+        self.lock = threading.RLock()
+        self.jobs: dict[str, CloneJob] = {}
+        self.previews: dict[str, Preview] = {}
+        self.importing = False
+        self.stopping = False
+
+    def pages(self) -> list[str]:
+        try:
+            return sorted(
+                (
+                    entry.name
+                    for entry in self.root.iterdir()
+                    if entry.is_dir() and not entry.is_symlink()
+                ),
+                key=str.lower,
+            )
+        except OSError:
+            return []
+
+    def items(self) -> list[dict]:
+        return [
+            item for name in self.pages() for item in archive_items(self.root / name)
+        ]
+
+    def page(self, host: str) -> Path:
+        if host not in self.pages():
+            raise ValueError("Unknown mirror: " + host)
+        return self.root / host
+
+    def active(self) -> bool:
+        return self.importing or any(
+            job.status in ("queued", "running") for job in self.jobs.values()
+        )
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {
+                "ok": True,
+                "save_dir": str(self.root),
+                "pages": self.items(),
+                "active": self.active(),
+                "jobs": [
+                    job.public()
+                    for job in sorted(self.jobs.values(), key=lambda item: item.created)
+                ],
+            }
+
+    def create_job(
+        self,
+        url: str,
+        name: str | None = None,
+        during_import: bool = False,
+        update: bool = False,
+    ) -> CloneJob:
+        url, host = normalize_url(url)
+        job_name = site_name(name) if name is not None else default_site_name(url)
+        with self.lock:
+            if self.stopping:
+                raise RuntimeError("Kage WebUI is stopping")
+            if self.importing and not during_import:
+                raise RuntimeError("Wait for the active import to finish")
+            # Batch jobs run sequentially in _batch, so same-host pages may queue together.
+            if not during_import and any(
+                job.name == job_name and job.status in ("queued", "running")
+                for job in self.jobs.values()
+            ):
+                raise ValueError("This site is already being cloned")
+            job = CloneJob(
+                secrets.token_urlsafe(8),
+                url,
+                host,
+                job_name,
+                custom=name is not None,
+                update=update,
+            )
+            self.jobs[job.id] = job
+        return job
+
+    def start_clone(
+        self, url: str, name: str | None = None, update: bool = False
+    ) -> CloneJob:
+        job = self.create_job(url, name, update=update)
+        job.status = "running"
+        job.detail = "Cloning " + job.url
+        threading.Thread(target=self._clone, args=(job,), daemon=True).start()
+        return job
+
+    def _clone(self, job: CloneJob) -> bool:
+        try:
+            run_clone(
+                job.url,
+                self.root,
+                job,
+                job.name if (job.custom or job.update) else None,
+                update=job.update,
+            )
+            job.status = "done"
+            job.detail = "Saved " + str(self.root / job.name)
+            return True
+        except Exception as exc:
+            job.status = "failed"
+            job.detail = str(exc)
+            return False
+
+    def start_batch(self, text: str) -> int:
+        urls = parse_urls(text)
+        with self.lock:
+            if self.stopping:
+                raise RuntimeError("Kage WebUI is stopping")
+            if self.active():
+                raise RuntimeError(
+                    "Wait for active clones to finish before starting a batch"
+                )
+            self.importing = True
+        jobs = []
+        try:
+            for url in urls:
+                jobs.append(self.create_job(url, during_import=True))
+        except Exception:
+            self.importing = False
+            with self.lock:
+                for job in jobs:
+                    self.jobs.pop(job.id, None)
+            raise
+        threading.Thread(target=self._batch, args=(jobs,), daemon=True).start()
+        return len(jobs)
+
+    def start_update(self, host: str, entry: str) -> CloneJob:
+        item = next(
+            (
+                item
+                for item in self.items()
+                if item["name"] == host and item["entry"] == entry
+            ),
+            None,
+        )
+        if not item:
+            raise ValueError("Unknown archived page: " + entry)
+        if not item["url"]:
+            raise ValueError("Page has no source URL; clone it again first")
+        return self.start_clone(item["url"], host, update=True)
+
+    def start_update_all(self) -> int:
+        items = [item for item in self.items() if item["url"]]
+        if not items:
+            raise ValueError("No saved pages with a source URL to update")
+        with self.lock:
+            if self.stopping:
+                raise RuntimeError("Kage WebUI is stopping")
+            if self.active():
+                raise RuntimeError(
+                    "Wait for active clones to finish before updating all"
+                )
+            self.importing = True
+        jobs = []
+        try:
+            for item in items:
+                jobs.append(
+                    self.create_job(
+                        item["url"],
+                        name=item["name"],
+                        during_import=True,
+                        update=True,
+                    )
+                )
+        except Exception:
+            self.importing = False
+            with self.lock:
+                for job in jobs:
+                    self.jobs.pop(job.id, None)
+            raise
+        threading.Thread(target=self._batch, args=(jobs,), daemon=True).start()
+        return len(jobs)
+
+    def _batch(self, jobs: list[CloneJob]) -> None:
+        try:
+            for job in jobs:
+                if self.stopping:
+                    break
+                job.status = "running"
+                job.detail = "Cloning " + job.url
+                self._clone(job)
+        finally:
+            self.importing = False
+
+    def remove(self, host: str, entry: str = "") -> None:
+        path = self.page(host)
+        with self.lock:
+            busy = any(
+                job.name == path.name and job.status in ("queued", "running")
+                for job in self.jobs.values()
+            )
+        if busy:
+            raise ValueError("Wait for the clone to finish before removing it")
+        target = None
+        remaining = []
+        if entry:
+            try:
+                target = (path / entry).resolve()
+                target.relative_to(path.resolve())
+            except (OSError, ValueError) as exc:
+                raise ValueError("Invalid mirror entry") from exc
+            if not target.is_file():
+                raise ValueError("Unknown mirror entry: " + entry)
+            target.unlink()
+            remaining = [
+                {"url": item["url"], "title": item["title"], "entry": item["entry"]}
+                for item in archive_items(path)
+                if item["entry"] != entry
+            ]
+        for preview in list(self.previews.values()):
+            if preview.host == host and (not remaining or preview.entry == entry):
+                self.stop_preview(preview.id)
+        if not remaining:
+            shutil.rmtree(path)
+            return
+        with METADATA_LOCK:
+            (path / ".kage-webui.json").write_text(
+                json.dumps({"pages": remaining}, ensure_ascii=False), encoding="utf-8"
+            )
+        if target is not None:
+            parent = target.parent
+            while parent != path:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+            clean_unused_assets(path)
+
+    def clear(self) -> None:
+        if self.active():
+            raise ValueError("Wait for active clones to finish before clearing")
+        for preview_id in list(self.previews):
+            self.stop_preview(preview_id)
+        for host in self.pages():
+            shutil.rmtree(self.root / host)
+
+    def get_preview(self, preview_id: str) -> Preview:
+        with self.lock:
+            preview = self.previews.get(preview_id)
+            if not preview:
+                raise ValueError("Unknown or closed preview")
+            preview.last_seen = time.monotonic()
+            if preview.close_timer:
+                preview.close_timer.cancel()
+                preview.close_timer = None
+            return preview
+
+    def start_preview(self, host: str, entry: str = "") -> Preview:
+        if self.stopping:
+            raise RuntimeError("Kage WebUI is stopping")
+        path = self.page(host)
+        if entry:
+            try:
+                target = (path / entry).resolve()
+                target.relative_to(path.resolve())
+            except (OSError, ValueError) as exc:
+                raise ValueError("Invalid mirror entry") from exc
+            if not target.is_file():
+                raise ValueError("Unknown mirror entry: " + entry)
+        port = free_port()
+        process = spawn_kage(["serve", str(path), "--addr", f"{HOST}:{port}"])
+        preview = Preview(secrets.token_urlsafe(8), host, port, process, entry=entry)
+        with self.lock:
+            self.previews[preview.id] = preview
+        threading.Thread(
+            target=self._read_preview, args=(preview,), daemon=True
+        ).start()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if port_open(port):
+                threading.Thread(
+                    target=self._watch_preview, args=(preview,), daemon=True
+                ).start()
+                return preview
+            if process.poll() is not None:
+                break
+            time.sleep(0.1)
+        detail = preview.detail
+        self.stop_preview(preview.id)
+        raise RuntimeError("Could not start kage serve: " + detail)
+
+    def _read_preview(self, preview: Preview) -> None:
+        with preview.process.stdout:
+            for line in preview.process.stdout:
+                line = clean_output(line)
+                if line:
+                    preview.detail = line
+
+    def _watch_preview(self, preview: Preview) -> None:
+        while preview.process.poll() is None:
+            remaining = TAB_TIMEOUT - (time.monotonic() - preview.last_seen)
+            if remaining <= 0:
+                self.stop_preview(preview.id)
+                return
+            time.sleep(min(1.0, remaining))
+
+    def schedule_preview_close(self, preview_id: str) -> None:
+        preview = self.get_preview(preview_id)
+        with self.lock:
+            preview.close_timer = threading.Timer(
+                1.5, self.stop_preview, args=(preview_id,)
+            )
+            preview.close_timer.daemon = True
+            preview.close_timer.start()
+
+    def stop_preview(self, preview_id: str) -> None:
+        with self.lock:
+            preview = self.previews.pop(preview_id, None)
+        if not preview:
+            return
+        if preview.close_timer:
+            preview.close_timer.cancel()
+        stop_process(preview.process)
+
+    def stop_all(self) -> None:
+        with self.lock:
+            self.stopping = True
+            jobs = list(self.jobs.values())
+            preview_ids = list(self.previews)
+        threads = []
+        for job in jobs:
+            if job.process and job.process.poll() is None:
+                t = threading.Thread(
+                    target=stop_process, args=(job.process,), daemon=True
+                )
+                t.start()
+                threads.append(t)
+        for preview_id in preview_ids:
+            self.stop_preview(preview_id)
+        for t in threads:
+            t.join(timeout=6)
+
+
+UI_HTML = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Kage WebUI</title><link rel="icon" href="data:,"><style>
+:root { color-scheme: light; --bg: #fff; --text: #222; --muted: #888;
+       --act: #999; --green: #007a4d; --red: #b42318; --border: #ddd;
+       --sb-track: #eee; --sb-thumb: #222; scrollbar-color: var(--sb-thumb) var(--sb-track); scrollbar-width: thin; }
+:root[data-theme="dark"] { color-scheme: dark; --bg: #000; --text: #ddd;
+  --muted: #999; --act: #999; --green: #4ade80; --red: #ff8585; --border: #333;
+  --sb-track: #222; --sb-thumb: #888; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: var(--sb-track); }
+::-webkit-scrollbar-thumb { background: var(--sb-thumb); }
+html { background: var(--bg); }
+html, body { height: 100%; }
+body { font-family: Consolas,'DejaVu Sans Mono','Liberation Mono',monospace;
+       color: var(--text); background: var(--bg); max-width: 100ch;
+       display: flex; flex-direction: column; box-sizing: border-box;
+       margin: 0 auto; height: 100vh; height: 100dvh; padding: 12px 12px 0; overflow: hidden; }
+.head, .meta { display: flex; justify-content: space-between; align-items: baseline;
+               flex: none; padding: 2px 0; margin-bottom: 6px; }
+h1, h2 { font-size: 1.2rem; font-weight: 500; margin: 0; }
+h2 { font-size: 1rem; }
+.path, .count, .empty { color: var(--muted); font-size: .85rem; }
+.path { flex: none; overflow-wrap: anywhere; margin-bottom: 4px; }
+form { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 12px;
+     align-items: center; flex: none; margin: 12px 0 8px; }
+textarea { min-width: 0; padding: 4px; color: var(--text);
+  background: var(--bg); border: 1px solid var(--border); border-radius: 3px;
+  font: inherit; line-height: 1.5; resize: vertical; overflow: auto; }
+textarea:focus { outline: none; }
+.clone-actions { display: grid; grid-template-columns: auto;
+  justify-items: start; justify-content: end; row-gap: 6px; }
+button { padding: 0; color: var(--text); background: none; border: none;
+         cursor: pointer; font: inherit; font-size: .85rem; }
+button:hover { color: var(--green); } button:disabled { opacity: .4; }
+.head-actions { display: flex; gap: 16px; }
+.error { color: var(--red); }
+#activity { flex: none; height: 7em; box-sizing: border-box; overflow-y: auto;
+  white-space: pre-wrap; overflow-wrap: anywhere; padding: 0;
+  color: var(--muted); font-size: .85rem; line-height: 1.4; }
+#activity .error { color: var(--red); }
+#activity:focus-visible { outline: 1px solid var(--text); outline-offset: -1px; }
+#archive-section { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+#archive-section .head { margin: 16px 0 0; }
+#archive-section .meta { margin-bottom: 6px; }
+#pages { flex: 1; min-height: 0; overflow-y: auto; margin: 0; padding: 0 0 12px;
+  list-style: none; }
+ul { list-style: none; padding: 0; }
+li { display: flex; align-items: baseline; gap: 12px; padding: 3px 0; }
+.site { flex: 0 0 25ch; min-width: 0; color: var(--text); text-decoration: none;
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.site:hover { text-decoration: underline; }
+.title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+         white-space: nowrap; color: var(--text); text-decoration: none; }
+.act { flex: 0 0 7ch; text-align: right; color: var(--act); }
+.act:hover { color: var(--red); }
+.date { flex: 0 0 16ch; min-width: 0; color: var(--muted); font-size: .85rem;
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-actions { display: flex; gap: 10px; flex: none; }
+.row-actions button { flex: 0 0 7ch; text-align: right; color: var(--act); }
+.row-actions .update-btn:hover { color: var(--green); }
+.row-actions .act:hover { color: var(--red); }
+button:focus-visible, a:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+@media (max-width: 650px) { form { grid-template-columns: 1fr; }
+  .clone-actions { justify-content: start; }
+  li { flex-wrap: wrap; gap: 4px 12px; }
+  .site { flex-basis: 22ch; } .title { flex-basis: 100%; order: 3; } }
+</style>
+<script>try { if (localStorage.getItem('kage-webui-dark') === '1') document.documentElement.dataset.theme = 'dark'; } catch (e) {}</script>
+</head><body>
+<div class="head"><h1>Kage WebUI</h1><div class="head-actions"><button id="toggle" type="button" title="Switch to day/night">[Light]</button><button id="close" type="button" title="Stop the service and close this tab">[Close]</button></div></div>
+<div id="save-dir" class="path"></div>
+<form id="clone-form"><textarea id="url" rows="2" required placeholder="https://example.com" aria-label="URLs to clone; Enter clones, Shift+Enter inserts a newline" spellcheck="false"></textarea>
+<div class="clone-actions"><button type="submit">[Clone]</button>
+<button id="clone-as" type="button">[Clone As]</button></div></form>
+<div id="activity" role="log" aria-label="Clone log" tabindex="0"></div>
+<section id="archive-section"><div class="head"><h2>Archived</h2></div>
+<div class="meta"><span id="count" class="count"></span><span class="head-actions"><button id="update-all" type="button">Update All</button><button id="clear" type="button">Clear</button></span></div>
+<ul id="pages"></ul><div id="empty" class="empty">Empty</div></section>
+<script>
+const TOKEN=__TOKEN__, $=id=>document.getElementById(id);
+let state={pages:[],jobs:[],active:false,save_dir:''},offline=false,stopping=false,booted=false;
+const seenJobs=new Map();
+function logLine(text,failed=false){const box=$('activity'),line=document.createElement('div');line.textContent=text;if(failed)line.className='error';box.appendChild(line);while(box.childNodes.length>500)box.removeChild(box.firstChild);box.scrollTop=box.scrollHeight}
+function logJobs(jobs){for(const j of jobs){const prev=seenJobs.get(j.id),key=j.status+'\n'+j.detail;if(!booted){seenJobs.set(j.id,key);continue}if(prev!==key){seenJobs.set(j.id,key);if(!prev||prev.split('\n')[0]!==j.status){logLine(`[${j.status}] ${j.url}`,j.status==='failed');if(j.status==='failed')logLine('  '+j.detail,true)}else if(j.status==='running')logLine(`  ${j.detail}`)}}}
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+async function api(path,data={}){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Kage-Token':TOKEN},body:JSON.stringify(data)});const j=await r.json().catch(()=>({ok:false,error:'Invalid response'}));if(!r.ok||j.ok===false)throw new Error(j.error||r.statusText);return j}
+function say(text,error=false){if(text)logLine(text,error)}
+function backendLost(){if(offline||stopping)return;offline=true;clearInterval(poll);events.close();say('Kage WebUI service has stopped. Close this tab and restart the userscript to reopen it.')}
+function render(){
+ $('save-dir').textContent='Save to: '+state.save_dir;$('save-dir').title=state.save_dir;
+ $('count').textContent=state.pages.length+' item(s)';
+ $('pages').innerHTML=state.pages.map(item=>{const url='/preview?host='+encodeURIComponent(item.name)+'&token='+encodeURIComponent(TOKEN),entry=item.entry?'&entry='+encodeURIComponent(item.entry):'';return `<li><a class="site" href="${esc(url)}" target="_blank" rel="noopener" title="${esc(item.name)}">${esc(item.name)}</a><a class="title" href="${esc(url+entry)}" target="_blank" rel="noopener" title="${esc(item.url)}">${esc(item.title)}</a><span class="date" title="${esc(item.date)}">${esc(item.date)}</span><span class="row-actions"><button class="update-btn" data-host="${esc(item.name)}" data-entry="${esc(item.entry)}">Update</button><button class="act" data-host="${esc(item.name)}" data-entry="${esc(item.entry)}">Remove</button></span></li>`}).join('');
+ logJobs(state.jobs);booted=true;
+ $('empty').hidden=state.pages.length>0;$('clear').disabled=!state.pages.length||state.active;
+ for(const b of document.querySelectorAll('#pages .act'))b.onclick=()=>removePage(b.dataset.host,b.dataset.entry);
+ for(const b of document.querySelectorAll('#pages .update-btn'))b.onclick=()=>updatePage(b.dataset.host,b.dataset.entry);
+}
+async function refresh(){if(stopping)return;try{const r=await fetch('/api/state',{headers:{'X-Kage-Token':TOKEN}});state=await r.json();if(!r.ok)throw new Error(state.error);render()}catch(e){if(stopping)return;if(e instanceof TypeError)backendLost();else say(e.message,true)}}
+async function clone(text,name=null){const urls=text.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);if(!urls.length)return;if(name&&urls.length!==1)return say('Clone As accepts one URL',true);try{if(urls.length===1)await api('/api/clone',{url:urls[0],name});else await api('/api/batch',{text});$('url').value='';await refresh()}catch(e){say(e.message,true)}}
+$('clone-form').onsubmit=e=>{e.preventDefault();clone($('url').value)};
+$('url').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('clone-form').requestSubmit()}};
+$('clone-as').onclick=()=>{const text=$('url').value,urls=text.split(/\r?\n/).filter(s=>s.trim());if(urls.length!==1)return say('Clone As accepts one URL',true);const url=urls[0].trim();let host='';try{host=new URL(url.includes('://')?url:'https://'+url).hostname}catch(e){}const name=prompt('Site name',host);if(name!==null)clone(url,name)};
+async function removePage(host,entry){try{await api('/api/remove',{host,entry});await refresh()}catch(e){say(e.message,true)}}
+async function updatePage(host,entry){try{await api('/api/update',{host,entry});await refresh()}catch(e){say(e.message,true)}}
+$('update-all').onclick=async()=>{try{await api('/api/update-all');await refresh()}catch(e){say(e.message,true)}};
+$('clear').onclick=async()=>{if(!confirm('Delete all saved mirrors?'))return;try{await api('/api/clear');await refresh()}catch(e){say(e.message,true)}};
+const btn=$('toggle');function isDark(){return document.documentElement.dataset.theme==='dark'}function setMode(dark){document.documentElement.dataset.theme=dark?'dark':'light';btn.textContent=dark?'[Dark]':'[Light]';try{localStorage.setItem('kage-webui-dark',dark?'1':'0')}catch(e){}}btn.onclick=()=>setMode(!isDark());setMode(isDark());
+const events=new EventSource('/api/events?token='+encodeURIComponent(TOKEN));events.onerror=backendLost;
+$('close').onclick=async()=>{if(stopping)return;stopping=true;clearInterval(poll);events.close();try{await api('/api/quit')}catch(e){}window.close();say('Service stopped. You can close this tab.')};
+window.addEventListener('beforeunload',()=>{if(stopping)return;stopping=true;events.close();fetch('/api/quit',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json','X-Kage-Token':TOKEN},body:'{}'}).catch(()=>{})});
+refresh();const poll=setInterval(refresh,2000);
+</script></body></html>"""
+
+PREVIEW_HTML = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>__HOST__ - Kage</title><link rel="icon" href="data:,"><style>
+html,body { margin: 0; height: 100%; font: 13px monospace; }
+header { box-sizing: border-box; height: 42px; padding: 12px; display: flex;
+         gap: 20px; border-bottom: 1px solid #888; }
+header span { flex: 1; } iframe { width: 100%; height: calc(100% - 42px);
+border: 0; } a { color: inherit; }
+</style></head><body><header><a id="home" href="#">Kage WebUI</a>
+<strong>__HOST__</strong><span id="status" role="status">Starting kage serve…</span>
+</header><iframe id="page" src="__URL__" title="Offline page"></iframe>
+<script>
+const TOKEN=__TOKEN__,ID=__ID__,$=id=>document.getElementById(id);
+let stopping=false;
+$('home').href='/?token='+encodeURIComponent(TOKEN);
+function stopped(message){$('status').textContent=message;$('page').hidden=true}
+async function check(){if(stopping)return;try{const r=await fetch('/api/preview?id='+encodeURIComponent(ID),{headers:{'X-Kage-Token':TOKEN}});const j=await r.json();if(!r.ok)throw new Error(j.error);if(!j.running)stopped('kage server stopped'+(j.code===null?'':' with code '+j.code)+'. Close this tab or return to Kage WebUI.')}catch(e){if(!stopping)$('status').textContent='Kage WebUI service is not running; preview server may be closed.'}}
+const events=new EventSource('/api/events?token='+encodeURIComponent(TOKEN));events.onerror=()=>{if(!stopping)$('status').textContent='Kage WebUI service connection closed.'};
+window.addEventListener('beforeunload',()=>{stopping=true;events.close();fetch('/api/preview-close',{method:'POST',keepalive: true,headers:{'Content-Type':'application/json','X-Kage-Token':TOKEN},body:JSON.stringify({id:ID})})});
+check();setInterval(check,2000);
+</script></body></html>"""
+
+
+def js_value(value: str) -> str:
+    return json.dumps(value).replace("<", "\\u003c")
+
+
+class AppServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address, app: App, token: str | None = None):
+        self.app = app
+        self.token = token or secrets.token_urlsafe(32)
+        self.last_seen = time.monotonic()
+        self.quit_timer = None
+        self.quit_lock = threading.Lock()
+        self.connection_lock = threading.Lock()
+        self.webui_connections = 0
+        self.disconnected_at = None
+        self.tab_timeout = TAB_TIMEOUT
+        self.disconnect_timeout = 2.0
+        super().__init__(address, Handler)
+
+    def touch(self) -> None:
+        with self.quit_lock:
+            self.last_seen = time.monotonic()
+            if self.quit_timer:
+                self.quit_timer.cancel()
+                self.quit_timer = None
+
+    def schedule_quit(self) -> None:
+        with self.quit_lock:
+            if self.quit_timer:
+                self.quit_timer.cancel()
+            self.quit_timer = threading.Timer(1.5, self.shutdown)
+            self.quit_timer.daemon = True
+            self.quit_timer.start()
+
+    def shutdown(self) -> None:
+        self.app.stopping = True
+        super().shutdown()
+
+    @property
+    def base_url(self) -> str:
+        return f"http://{HOST}:{self.server_port}/?" + urlencode({"token": self.token})
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: AppServer
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def send_data(self, status: int, data: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        if status >= 400:
+            # The POST body may be unread on auth failures; never reuse this socket.
+            self.close_connection = True
+            self.send_header("Connection", "close")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'unsafe-inline'; "
+            "style-src 'unsafe-inline'; connect-src 'self'; "
+            "img-src 'self' data:; frame-src http://127.0.0.1:*",
+        )
+        self.end_headers()
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            self.wfile.write(data)
+
+    def send_json(self, value: dict, status: int = 200) -> None:
+        data = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        self.send_data(status, data, "application/json; charset=utf-8")
+
+    def send_html(self, page: str, status: int = 200) -> None:
+        self.send_data(status, page.encode(), "text/html; charset=utf-8")
+
+    def query_token(self) -> bool:
+        token = parse_qs(urlsplit(self.path).query).get("token", [""])[0]
+        if secrets.compare_digest(token, self.server.token):
+            self.server.touch()
+            return True
+        self.send_json({"ok": False, "error": "Invalid local access token"}, 403)
+        return False
+
+    def authorized(self) -> bool:
+        token = self.headers.get("X-Kage-Token", "")
+        if secrets.compare_digest(token, self.server.token):
+            self.server.touch()
+            return True
+        self.send_json({"ok": False, "error": "Invalid local access token"}, 403)
+        return False
+
+    def body(self) -> dict:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length < 0 or length > 1048576:
+            raise ValueError("Request body is too large")
+        data = self.rfile.read(length)
+        return json.loads(data.decode("utf-8")) if data else {}
+
+    def do_GET(self) -> None:
+        parsed = urlsplit(self.path)
+        params = parse_qs(parsed.query)
+        if parsed.path == "/":
+            if not self.query_token():
+                return
+            self.server.touch()
+            self.send_html(UI_HTML.replace("__TOKEN__", js_value(self.server.token)))
+            return
+        if parsed.path == "/api/events":
+            if not self.query_token():
+                return
+            self.server.touch()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            with self.server.connection_lock:
+                self.server.webui_connections += 1
+                self.server.disconnected_at = None
+            try:
+                while True:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    time.sleep(1)
+            except OSError:
+                pass
+            finally:
+                with self.server.connection_lock:
+                    self.server.webui_connections -= 1
+                    if self.server.webui_connections == 0:
+                        self.server.disconnected_at = time.monotonic()
+            return
+        if parsed.path == "/preview":
+            if not self.query_token():
+                return
+            try:
+                if preview_id := params.get("id", [""])[0]:
+                    preview = self.server.app.get_preview(preview_id)
+                else:
+                    preview = self.server.app.start_preview(
+                        params.get("host", [""])[0], params.get("entry", [""])[0]
+                    )
+                page = (
+                    PREVIEW_HTML.replace("__HOST__", html.escape(preview.host))
+                    .replace("__URL__", html.escape(preview.url))
+                    .replace("__TOKEN__", js_value(self.server.token))
+                    .replace("__ID__", js_value(preview.id))
+                )
+                self.send_html(page)
+            except Exception as exc:
+                self.send_html(
+                    "<!DOCTYPE html><title>Kage preview</title><p>"
+                    + html.escape(str(exc))
+                    + "</p>",
+                    500,
+                )
+            return
+        if not self.authorized():
+            return
+        try:
+            if parsed.path == "/api/state":
+                self.server.touch()
+                self.send_json(self.server.app.snapshot())
+            elif parsed.path == "/api/preview":
+                preview = self.server.app.get_preview(params.get("id", [""])[0])
+                self.send_json({"ok": True, **preview.public()})
+            else:
+                self.send_json({"ok": False, "error": "Unknown endpoint"}, 404)
+        except Exception as exc:
+            self.send_json({"ok": False, "error": str(exc)}, 400)
+
+    def do_POST(self) -> None:
+        if not self.authorized():
+            return
+        path = urlsplit(self.path).path
+        try:
+            data = self.body()
+            app = self.server.app
+            if path == "/api/quit":
+                self.server.schedule_quit()
+                self.send_json({"ok": True})
+            elif path == "/api/clone":
+                job = app.start_clone(
+                    str(data.get("url", "")), data.get("name") or None
+                )
+                self.send_json({"ok": True, "job": job.public()})
+            elif path == "/api/batch":
+                count = app.start_batch(str(data.get("text", "")))
+                self.send_json({"ok": True, "count": count})
+            elif path == "/api/clipboard":
+                count = app.start_batch(clipboard_text())
+                self.send_json({"ok": True, "count": count})
+            elif path == "/api/update":
+                job = app.start_update(
+                    str(data.get("host", "")), str(data.get("entry", ""))
+                )
+                self.send_json({"ok": True, "job": job.public()})
+            elif path == "/api/update-all":
+                count = app.start_update_all()
+                self.send_json({"ok": True, "count": count})
+            elif path == "/api/remove":
+                app.remove(str(data.get("host", "")), str(data.get("entry", "")))
+                self.send_json({"ok": True})
+            elif path == "/api/clear":
+                app.clear()
+                self.send_json({"ok": True})
+            elif path == "/api/preview-close":
+                app.schedule_preview_close(str(data.get("id", "")))
+                self.send_json({"ok": True})
+            else:
+                self.send_json({"ok": False, "error": "Unknown endpoint"}, 404)
+        except Exception as exc:
+            self.send_json({"ok": False, "error": str(exc)}, 400)
+
+
+def watch_webui(server: AppServer) -> None:
+    while True:
+        with server.connection_lock:
+            connected = server.webui_connections > 0
+            disconnected_at = server.disconnected_at
+        now = time.monotonic()
+        if connected:
+            remaining = 1.0
+        elif disconnected_at is not None:
+            remaining = server.disconnect_timeout - (now - disconnected_at)
+        else:
+            remaining = server.tab_timeout - (now - server.last_seen)
+        if remaining <= 0:
+            server.shutdown()
+            return
+        time.sleep(min(0.2, remaining))
+
+
+def serve_webui(root: Path, port: int, token: str) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    server = AppServer((HOST, port), App(root), token)
+    threading.Thread(target=watch_webui, args=(server,), daemon=True).start()
+
+    def terminate(signum, frame):
+        server.app.stopping = True
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    try:
+        signal.signal(signal.SIGTERM, terminate)
+        signal.signal(signal.SIGINT, terminate)
+    except (ValueError, OSError):
+        pass
+    try:
+        server.serve_forever(poll_interval=0.1)
+    finally:
+        if server.quit_timer:
+            server.quit_timer.cancel()
+        server.app.stop_all()
+        server.server_close()
+
+
+def start_webui(root: Path) -> None:
+    port = free_port()
+    token = secrets.token_urlsafe(32)
+    options = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        options["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    else:
+        options["start_new_session"] = True
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "__webui__",
+            str(root),
+            str(port),
+            token,
+        ],
+        **options,
+    )
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if port_open(port):
+            url = f"http://{HOST}:{port}/?" + urlencode({"token": token})
+            send("open -t " + url)
+            return
+        if process.poll() is not None:
+            break
+        time.sleep(0.1)
+    stop_process(process)
+    raise RuntimeError("Could not start the Kage WebUI server")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="kage_webui")
+    commands = parser.add_subparsers(dest="action", required=True)
+    clone_cmd = commands.add_parser("clone", help="clone a URL")
+    clone_cmd.add_argument("url", nargs="?", help="defaults to QUTE_URL")
+    clone_cmd.add_argument("--save-dir", metavar="DIRECTORY")
+    clone_cmd.add_argument("--clone-as", metavar="SITE_NAME")
+    source = clone_cmd.add_mutually_exclusive_group()
+    source.add_argument("--import-file", metavar="FILE")
+    source.add_argument("--from-clipboard", action="store_true")
+    for action in ("list", "webui"):
+        command = commands.add_parser(action)
+        command.add_argument("--save-dir", metavar="DIRECTORY")
+    args = parser.parse_args(argv)
+    if args.action == "clone":
+        batch = args.import_file or args.from_clipboard
+        if args.url and batch:
+            parser.error("URL cannot be combined with a batch source")
+        if batch and args.clone_as:
+            parser.error("--clone-as cannot be combined with a batch source")
+    return args
+
+
+def clone_one(url: str, root: Path, name: str | None = None) -> bool:
+    try:
+        run_clone(url, root, name=name)
+        return True
+    except Exception as exc:
+        info(f"Kage: clone failed for {url}: {exc}", error=True)
+        return False
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments[:1] == ["__webui__"]:
+        serve_webui(Path(arguments[1]), int(arguments[2]), arguments[3])
+        return 0
+    args = parse_args(arguments)
+    try:
+        root = save_root(args.save_dir)
+        app = App(root)
+        if args.action == "list":
+            items = app.items()
+            if not items:
+                info("No saved pages")
+            for item in items:
+                info(item["name"] + " - " + item["title"])
+            return 0
+        if args.action == "webui":
+            start_webui(root)
+            return 0
+        if args.import_file or args.from_clipboard:
+            urls = (
+                read_import(args.import_file)
+                if args.import_file
+                else parse_urls(clipboard_text())
+            )
+        else:
+            urls = [args.url or os.environ.get("QUTE_URL", "")]
+        # One message listing all URLs, so qutebrowser does not overwrite earlier ones.
+        info(
+            f"Kage: cloning {len(urls)} URL(s): " + ", ".join(urls),
+            immediate=True,
+        )
+        failed = sum(not clone_one(url, root, name=args.clone_as) for url in urls)
+        summary = f"Kage: saved {len(urls) - failed} of {len(urls)} in {root}"
+        if failed:
+            summary = (
+                f"Kage: {len(urls) - failed} saved, {failed} failed; saved in {root}"
+            )
+        info(summary)
+        return int(bool(failed))
+    except Exception as exc:
+        info("Kage WebUI: " + str(exc), error=True)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
