@@ -1,0 +1,11 @@
+clear_site_cookies
+get_cookies
+image_catch
+kage_webui
+read_later
+rss_feed_find
+screenshot
+screenshot_full_page
+wappalyzer
+yank_select_as_markdown
+page-toc.js
