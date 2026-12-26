@@ -1,15 +1,23 @@
-amends "hk:/Config.pkl"
+amends "package://github.com/jdx/hk/releases/download/v2.19.0/hk@2.19.0#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.19.0/hk@2.19.0#/Builtins.pkl"
 
 fail_fast = false
 
+exclude = List(".venv", "venv", "__pycache__", "dist", "build", "*.egg-info", "*.lock")
+
+local binary_excludes = List(
+  "*.png", "*.jpg", "*.gif", "*.ico", "*.woff", "*.woff2",
+  "*.ttf", "*.otf", "*.pdf", "*.zip", "*.pyc", "*.so", "*.pyd"
+)
+
 steps {
-  ["ruff-check"] {
-    check = "uvx ruff check ."
-    fix = "uvx ruff check --fix ."
-  }
-  ["ruff-format"] {
-    check = "uvx ruff format --check ."
-    fix = "uvx ruff format ."
-    depends = "ruff-check"
-  }
+  ["trailing-whitespace"] = (Builtins.trailing_whitespace) { exclude = binary_excludes }
+  ["newlines"]            = (Builtins.newlines)            { exclude = binary_excludes }
+  ["merge-conflict"]      = Builtins.check_merge_conflict
+  ["large-files"]         = Builtins.check_added_large_files
+
+  ["ruff"]        = Builtins.ruff
+  ["ruff-format"] = (Builtins.ruff_format) { depends = "ruff" }
+
+  // ["mypy"] = (Builtins.mypy) { profiles = List("ci") }
 }
