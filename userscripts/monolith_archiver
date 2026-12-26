@@ -1,0 +1,1197 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+# Embedded browser JavaScript and HTML retain their original line breaks.
+# ruff: noqa: E501
+"""Archive single pages as self-contained HTML files with monolith from qutebrowser.
+
+Config (recommended):
+    config.bind(",mc", "spawn --userscript monolith_archiver clone")
+    config.bind(",ml", "spawn --userscript monolith_archiver list")
+    config.bind(",mw", "spawn --userscript monolith_archiver webui")
+
+Commands:
+    :spawn --userscript monolith_archiver clone [URL] [--clone-as NAME] [--save-dir DIRECTORY] [--insecure]
+    :spawn --userscript monolith_archiver clone --import-file FILE [--save-dir DIRECTORY] [--insecure]
+    :spawn --userscript monolith_archiver clone --from-clipboard [--save-dir DIRECTORY] [--insecure]
+    :spawn --userscript monolith_archiver list [--save-dir DIRECTORY]
+    :spawn --userscript monolith_archiver webui [--save-dir DIRECTORY] [--insecure]
+
+Notes:
+    clone uses QUTE_URL when URL is omitted. Each page is stored as one HTML file
+    under --save-dir (default QUTE_DOWNLOAD_DIR/monolith_archiver); --clone-as
+    picks a file name without needing .html. Pages are archived with JavaScript
+    removed (-j), network access isolated (-I), and noscript unwrapped (-n), so
+    they need neither monolith nor a server once downloaded. monolith does not
+    run page JavaScript to render content. --insecure passes -k to skip TLS
+    certificate verification (needed behind TLS-intercepting proxies that break
+    monolith's trust store). In webui, clicking an entry opens it through the
+    local service; closing the last WebUI tab or clicking Close stops the
+    service and active clones. monolith must be installed separately.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import html
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+HOST = "127.0.0.1"
+TAB_TIMEOUT = 90.0
+METADATA_NAME = ".monolith-archiver.json"
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+TITLE = re.compile(r"<title\b[^>]*>(.*?)</title>", re.I | re.S)
+META_TAG = re.compile(r"<meta\b[^>]*>", re.I)
+TIME_TAG = re.compile(r"<time\b[^>]*\bdatetime\s*=\s*[\"']([^\"']+)[\"']", re.I)
+JSON_DATE = re.compile(r'"(?:datePublished|dateModified)"\s*:\s*"([^"]+)"', re.I)
+SAVED_FROM = re.compile(r"<!--\s*Saved from (\S+) at ", re.I)
+DATE_KEYS = (
+    "article:published_time",
+    "datepublished",
+    "date",
+    "publishdate",
+    "publish_date",
+    "pubdate",
+    "dc.date.issued",
+    "dc.date",
+    "sailthru.date",
+)
+METADATA_LOCK = threading.Lock()
+_DATE_CACHE: dict[str, tuple[int, str]] = {}
+RESERVED_STEMS = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def qute_ipc(command: str) -> bool:
+    proc = subprocess.run(
+        ["qutebrowser", ":" + command],
+        capture_output=True,
+        timeout=10,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def send(command: str, immediate: bool = False) -> None:
+    fifo = os.environ.get("QUTE_FIFO")
+    # Windows QUTE_FIFO is a file executed after exit; run live start notices via IPC.
+    if immediate and fifo:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            if qute_ipc(command):
+                return
+    if fifo:
+        with open(fifo, "a", encoding="utf-8") as handle:
+            handle.write(command + "\n")
+    else:
+        print(command)
+
+
+def info(text: str, error: bool = False, immediate: bool = False) -> None:
+    command = "message-error " if error else "message-info "
+    send(command + json.dumps(text, ensure_ascii=False), immediate=immediate)
+
+
+def save_root(value: str | None) -> Path:
+    if value:
+        return Path(os.path.expandvars(value)).expanduser().resolve()
+    base = os.environ.get("QUTE_DOWNLOAD_DIR") or str(Path.home() / "Downloads")
+    return Path(os.path.expandvars(base)).expanduser().resolve() / "monolith_archiver"
+
+
+def normalize_url(value: str) -> tuple[str, str]:
+    value = value.strip()
+    if not value:
+        raise ValueError("A URL is required")
+    if "://" not in value:
+        value = "https://" + value
+    parsed = urlsplit(value)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Only HTTP(S) URLs with a host are accepted")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid URL port") from exc
+    host = parsed.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    if port and not (
+        (parsed.scheme == "http" and port == 80)
+        or (parsed.scheme == "https" and port == 443)
+    ):
+        host += f":{port}"
+    return value, host
+
+
+def archive_stem(value: str) -> str:
+    name = value.strip()
+    if name.lower().endswith(".html"):
+        name = name[:-5]
+    name = name[:100]
+    invalid = set('<>:"/\\|?*')
+    if (
+        not name
+        or name in (".", "..")
+        or name != name.rstrip(" .")
+        or name.upper() in RESERVED_STEMS
+        or any(ord(char) < 32 or char in invalid for char in name)
+    ):
+        raise ValueError("Invalid file name: " + value[:80])
+    return name
+
+
+def default_stem(url: str) -> str:
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "page").replace(":", "_")
+    parts = [part for part in parsed.path.split("/") if part]
+    slug = parts[-1] if parts else ""
+    slug = re.sub(r"\.html?$", "", slug, flags=re.I)
+    slug = re.sub(r"[^\w.-]+", "-", slug).strip("-.")[:60]
+    digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:6]
+    stem = f"{host}-{slug}-{digest}" if slug else f"{host}-{digest}"
+    return archive_stem(stem)
+
+
+def target_entry(url: str, name: str | None) -> str:
+    return (archive_stem(name) if name is not None else default_stem(url)) + ".html"
+
+
+def parse_urls(text: str) -> list[str]:
+    urls = [line.strip() for line in text.splitlines() if line.strip()]
+    if not urls:
+        raise ValueError("No URLs found")
+    return urls
+
+
+def read_import(value: str) -> list[str]:
+    path = Path(os.path.expandvars(value)).expanduser()
+    return parse_urls(path.read_text(encoding="utf-8-sig"))
+
+
+def clipboard_text() -> str:
+    if sys.platform == "win32":
+        shell = shutil.which("powershell") or shutil.which("pwsh")
+        if not shell:
+            raise RuntimeError("PowerShell is required to read the clipboard")
+        command = [shell, "-NoProfile", "-Command", "Get-Clipboard -Raw"]
+    elif sys.platform == "darwin":
+        command = ["pbpaste"]
+    elif shutil.which("wl-paste"):
+        command = ["wl-paste", "--no-newline"]
+    elif shutil.which("xclip"):
+        command = ["xclip", "-selection", "clipboard", "-o"]
+    else:
+        raise RuntimeError("Install wl-clipboard or xclip to read the clipboard")
+    try:
+        text = subprocess.check_output(
+            command,
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            timeout=10,
+        ).strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("Could not read the clipboard") from exc
+    if not text:
+        raise ValueError("The clipboard is empty")
+    return text
+
+
+def html_title(path: Path) -> str:
+    try:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            text = handle.read(262144)
+    except OSError:
+        return ""
+    match = TITLE.search(text)
+    return html.unescape(re.sub(r"\s+", " ", match.group(1))).strip() if match else ""
+
+
+def source_url(path: Path) -> str:
+    try:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            match = SAVED_FROM.search(handle.read(4096))
+    except OSError:
+        return ""
+    return html.unescape(match.group(1)) if match else ""
+
+
+def load_metadata(path: Path) -> list[dict]:
+    try:
+        data = json.loads((path / METADATA_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    pages = data.get("pages") if isinstance(data, dict) else None
+    if not isinstance(pages, list):
+        return []
+    return [item for item in pages if isinstance(item, dict)]
+
+
+def save_metadata(path: Path, pages: list[dict]) -> None:
+    tmp = path / f".metadata-{secrets.token_hex(4)}.tmp"
+    tmp.write_text(json.dumps({"pages": pages}, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path / METADATA_NAME)
+
+
+def write_metadata(path: Path, url: str, title: str, entry: str) -> None:
+    with METADATA_LOCK:
+        pages = load_metadata(path)
+        record = {"url": url, "title": title, "entry": entry}
+        for index, item in enumerate(pages):
+            if item.get("entry") == entry:
+                pages[index] = record
+                break
+        else:
+            pages.append(record)
+        save_metadata(path, pages)
+
+
+def tag_attr(tag: str, name: str) -> str:
+    match = re.search(rf"\b{name}\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", tag, re.I)
+    return next((g for g in match.groups() if g is not None), "") if match else ""
+
+
+def format_page_date(raw: str) -> str:
+    value = html.unescape(raw).strip()
+    if not value:
+        return ""
+    dt = None
+    with contextlib.suppress(ValueError):
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if dt is None:
+        with contextlib.suppress(ValueError, TypeError):
+            dt = parsedate_to_datetime(value)
+    if dt is not None:
+        has_time = bool(re.search(r"\d{2}:\d{2}", value))
+        return dt.strftime("%Y-%m-%d %H:%M" if has_time else "%Y-%m-%d")
+    return value[:32]
+
+
+def extract_page_date(text: str) -> str:
+    metas: dict[str, str] = {}
+    for tag in META_TAG.findall(text):
+        key = (
+            tag_attr(tag, "property")
+            or tag_attr(tag, "name")
+            or tag_attr(tag, "itemprop")
+        ).lower()
+        content = tag_attr(tag, "content")
+        if key and content and key not in metas:
+            metas[key] = content
+    candidates = [metas.get(k, "") for k in DATE_KEYS]
+    candidates += [
+        metas.get(k, "")
+        for k in ("article:modified_time", "og:updated_time", "datemodified")
+    ]
+    time_tags = TIME_TAG.findall(text) + JSON_DATE.findall(text)
+    for raw in candidates + time_tags:
+        if raw.strip():
+            return format_page_date(raw)
+    return ""
+
+
+def page_date(candidate: Path) -> str:
+    try:
+        mtime = candidate.stat().st_mtime_ns
+        key = str(candidate)
+        cached = _DATE_CACHE.get(key)
+        if cached and cached[0] == mtime:
+            return cached[1]
+        with candidate.open(encoding="utf-8", errors="replace") as handle:
+            value = extract_page_date(handle.read(262144))
+    except OSError:
+        return ""
+    if len(_DATE_CACHE) > 2000:
+        _DATE_CACHE.clear()
+    _DATE_CACHE[key] = (mtime, value)
+    return value
+
+
+def archive_items(root: Path) -> list[dict]:
+    saved = {str(item.get("entry", "")): item for item in load_metadata(root)}
+    try:
+        files = sorted(
+            p for p in root.glob("*.html") if p.is_file() and not p.name.startswith(".")
+        )
+    except OSError:
+        return []
+    items = []
+    for path in files:
+        meta = saved.get(path.name, {})
+        title = str(meta.get("title", "")) or html_title(path) or path.stem
+        url = str(meta.get("url", "")) or source_url(path)
+        items.append(
+            {
+                "name": path.stem,
+                "entry": path.name,
+                "url": url,
+                "title": title,
+                "date": page_date(path),
+            }
+        )
+    return items
+
+
+def monolith_executable() -> str:
+    executable = shutil.which("monolith")
+    if not executable:
+        raise RuntimeError("monolith was not found on PATH")
+    return executable
+
+
+def spawn_monolith(arguments: list[str]) -> subprocess.Popen:
+    options = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "bufsize": 1,
+    }
+    if os.name == "nt":
+        options["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+    else:
+        options["start_new_session"] = True
+    return subprocess.Popen([monolith_executable(), *arguments], **options)
+
+
+def clean_output(line: str) -> str:
+    return ANSI.sub("", line).strip()[-1000:]
+
+
+def stop_process(process: subprocess.Popen) -> None:
+    if process.poll() is not None:
+        return
+    if os.name == "nt" and getattr(process, "pid", None):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+    elif getattr(process, "pid", None):
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+    if process.poll() is None:
+        process.terminate()
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=3)
+
+
+@dataclass
+class ArchiveJob:
+    id: str
+    url: str
+    entry: str
+    status: str = "queued"
+    detail: str = "Waiting"
+    overwrite: bool = False
+    created: float = field(default_factory=time.time)
+    process: subprocess.Popen | None = field(default=None, repr=False)
+
+    def public(self) -> dict:
+        return {
+            "id": self.id,
+            "url": self.url,
+            "name": self.entry,
+            "status": self.status,
+            "detail": self.detail,
+        }
+
+
+def run_clone(
+    url: str,
+    root: Path,
+    job: ArchiveJob | None = None,
+    entry: str | None = None,
+    overwrite: bool = False,
+    insecure: bool = False,
+) -> str:
+    url, _host = normalize_url(url)
+    entry = entry or target_entry(url, None)
+    root.mkdir(parents=True, exist_ok=True)
+    target = root / entry
+    if target.exists() and not overwrite:
+        raise ValueError("Name already exists: " + entry)
+    arguments = ["-j", "-I", "-n", "-t", "30"]
+    if insecure:
+        arguments.append("-k")
+    tmp = root / f".tmp-{secrets.token_hex(6)}.html"
+    arguments += ["-o", str(tmp), url]
+    try:
+        process = spawn_monolith(arguments)
+        if job:
+            job.process = process
+        output = deque(maxlen=20)
+        with process.stdout:
+            for line in process.stdout:
+                line = clean_output(line)
+                if line:
+                    output.append(line)
+                    if job is not None:
+                        job.detail = line
+        code = process.wait()
+        if code or not tmp.is_file() or tmp.stat().st_size == 0:
+            detail = "\n".join(output) or f"monolith exited with code {code}"
+            raise RuntimeError(detail)
+        # Same-directory temp keeps os.replace atomic even across volumes.
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+    write_metadata(root, url, html_title(target), entry)
+    return entry
+
+
+class App:
+    def __init__(self, root: Path, insecure: bool = False):
+        self.root = root
+        self.insecure = insecure
+        self.lock = threading.RLock()
+        self.jobs: dict[str, ArchiveJob] = {}
+        self.importing = False
+        self.stopping = False
+
+    def items(self) -> list[dict]:
+        return archive_items(self.root)
+
+    def html_file(self, entry: str) -> Path:
+        if (
+            not entry
+            or Path(entry).name != entry
+            or entry.startswith(".")
+            or not entry.lower().endswith(".html")
+        ):
+            raise ValueError("Invalid page entry: " + entry)
+        path = (self.root / entry).resolve()
+        if path.parent != self.root.resolve() or not path.is_file():
+            raise ValueError("Unknown page: " + entry)
+        return path
+
+    def active(self) -> bool:
+        return self.importing or any(
+            job.status in ("queued", "running") for job in self.jobs.values()
+        )
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {
+                "ok": True,
+                "save_dir": str(self.root),
+                "pages": self.items(),
+                "active": self.active(),
+                "jobs": [
+                    job.public()
+                    for job in sorted(self.jobs.values(), key=lambda item: item.created)
+                ],
+            }
+
+    def create_job(
+        self,
+        url: str,
+        name: str | None = None,
+        during_import: bool = False,
+        update: bool = False,
+        entry: str | None = None,
+        overwrite: bool | None = None,
+    ) -> ArchiveJob:
+        url, _host = normalize_url(url)
+        job_entry = entry or target_entry(url, name)
+        if overwrite is None:
+            overwrite = update if name is not None else True
+        with self.lock:
+            if self.stopping:
+                raise RuntimeError("Monolith Archiver is stopping")
+            if self.importing and not during_import:
+                raise RuntimeError("Wait for the active import to finish")
+            if not during_import and any(
+                job.entry == job_entry and job.status in ("queued", "running")
+                for job in self.jobs.values()
+            ):
+                raise ValueError("This page is already being archived: " + job_entry)
+            job = ArchiveJob(
+                secrets.token_urlsafe(8),
+                url,
+                job_entry,
+                overwrite=overwrite,
+            )
+            self.jobs[job.id] = job
+        return job
+
+    def _start_job(self, job: ArchiveJob) -> ArchiveJob:
+        job.status = "running"
+        job.detail = "Archiving " + job.url
+        threading.Thread(target=self._archive, args=(job,), daemon=True).start()
+        return job
+
+    def start_clone(
+        self, url: str, name: str | None = None, update: bool = False
+    ) -> ArchiveJob:
+        return self._start_job(self.create_job(url, name, update=update))
+
+    def _archive(self, job: ArchiveJob) -> bool:
+        try:
+            run_clone(
+                job.url,
+                self.root,
+                job,
+                entry=job.entry,
+                overwrite=job.overwrite,
+                insecure=self.insecure,
+            )
+            job.status = "done"
+            job.detail = "Saved " + str(self.root / job.entry)
+            return True
+        except Exception as exc:
+            job.status = "failed"
+            job.detail = str(exc)
+            return False
+
+    def _run_jobs(self, jobs: list[ArchiveJob]) -> None:
+        try:
+            for job in jobs:
+                if self.stopping:
+                    break
+                job.status = "running"
+                job.detail = "Archiving " + job.url
+                self._archive(job)
+        finally:
+            self.importing = False
+
+    def _queue_batch(self, jobs_factory) -> int:
+        with self.lock:
+            if self.stopping:
+                raise RuntimeError("Monolith Archiver is stopping")
+            if self.active():
+                raise RuntimeError("Wait for active archives to finish first")
+            self.importing = True
+        try:
+            jobs = jobs_factory()
+        except Exception:
+            self.importing = False
+            raise
+        threading.Thread(target=self._run_jobs, args=(jobs,), daemon=True).start()
+        return len(jobs)
+
+    def start_batch(self, text: str) -> int:
+        urls = parse_urls(text)
+        return self._queue_batch(
+            lambda: [self.create_job(url, during_import=True) for url in urls]
+        )
+
+    def start_update(self, entry: str) -> ArchiveJob:
+        item = next((i for i in self.items() if i["entry"] == entry), None)
+        if not item:
+            raise ValueError("Unknown archived page: " + entry)
+        if not item["url"]:
+            raise ValueError("Page has no source URL; archive it again first")
+        job = self.create_job(
+            item["url"], update=True, entry=item["entry"], overwrite=True
+        )
+        return self._start_job(job)
+
+    def start_update_all(self) -> int:
+        items = [item for item in self.items() if item["url"]]
+        if not items:
+            raise ValueError("No saved pages with a source URL to update")
+        return self._queue_batch(
+            lambda: [
+                self.create_job(
+                    item["url"],
+                    during_import=True,
+                    update=True,
+                    entry=item["entry"],
+                    overwrite=True,
+                )
+                for item in items
+            ]
+        )
+
+    def remove(self, entry: str) -> None:
+        target = self.html_file(entry)
+        with self.lock:
+            busy = any(
+                job.entry == entry and job.status in ("queued", "running")
+                for job in self.jobs.values()
+            )
+        if busy:
+            raise ValueError("Wait for the archive to finish before removing it")
+        target.unlink()
+        with METADATA_LOCK:
+            pages = [
+                {
+                    "url": i.get("url", ""),
+                    "title": i.get("title", ""),
+                    "entry": i["entry"],
+                }
+                for i in load_metadata(self.root)
+                if i.get("entry") != entry and isinstance(i.get("entry"), str)
+            ]
+            save_metadata(self.root, pages)
+
+    def clear(self) -> None:
+        if self.active():
+            raise ValueError("Wait for active archives to finish before clearing")
+        for item in self.items():
+            self.html_file(item["entry"]).unlink(missing_ok=True)
+        (self.root / METADATA_NAME).unlink(missing_ok=True)
+
+    def stop_all(self) -> None:
+        with self.lock:
+            self.stopping = True
+            processes = [
+                job.process
+                for job in self.jobs.values()
+                if job.process and job.process.poll() is None
+            ]
+        threads = []
+        for process in processes:
+            thread = threading.Thread(target=stop_process, args=(process,), daemon=True)
+            thread.start()
+            threads.append(thread)
+        for thread in threads:
+            thread.join(timeout=6)
+
+
+UI_HTML = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Monolith Archiver</title><link rel="icon" href="data:,"><style>
+:root { color-scheme: light; --bg: #fff; --text: #222; --muted: #888;
+       --act: #999; --green: #007a4d; --red: #b42318; --border: #ddd;
+       --sb-track: #eee; --sb-thumb: #222; scrollbar-color: var(--sb-thumb) var(--sb-track); scrollbar-width: thin; }
+:root[data-theme="dark"] { color-scheme: dark; --bg: #000; --text: #ddd;
+  --muted: #999; --act: #999; --green: #4ade80; --red: #ff8585; --border: #333;
+  --sb-track: #222; --sb-thumb: #888; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: var(--sb-track); }
+::-webkit-scrollbar-thumb { background: var(--sb-thumb); }
+html { background: var(--bg); }
+html, body { height: 100%; }
+body { font-family: Consolas,'DejaVu Sans Mono','Liberation Mono',monospace;
+       color: var(--text); background: var(--bg); max-width: 100ch;
+       display: flex; flex-direction: column; box-sizing: border-box;
+       margin: 0 auto; height: 100vh; height: 100dvh; padding: 12px 12px 0; overflow: hidden; }
+.head, .meta { display: flex; justify-content: space-between; align-items: baseline;
+               flex: none; padding: 2px 0; margin-bottom: 6px; }
+h1, h2 { font-size: 1.2rem; font-weight: 500; margin: 0; }
+h2 { font-size: 1rem; }
+.path, .count, .empty { color: var(--muted); font-size: .85rem; }
+.path { flex: none; overflow-wrap: anywhere; margin-bottom: 4px; }
+form { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 12px;
+     align-items: center; flex: none; margin: 12px 0 8px; }
+textarea { min-width: 0; padding: 4px; color: var(--text);
+  background: var(--bg); border: 1px solid var(--border); border-radius: 3px;
+  font: inherit; line-height: 1.5; resize: vertical; overflow: auto; }
+textarea:focus { outline: none; }
+.clone-actions { display: grid; grid-template-columns: auto;
+  justify-items: start; justify-content: end; row-gap: 6px; }
+button { padding: 0; color: var(--text); background: none; border: none;
+         cursor: pointer; font: inherit; font-size: .85rem; }
+button:hover { color: var(--green); } button:disabled { opacity: .4; }
+.head-actions { display: flex; gap: 16px; }
+.error { color: var(--red); }
+#activity { flex: none; height: 7em; box-sizing: border-box; overflow-y: auto;
+  white-space: pre-wrap; overflow-wrap: anywhere; padding: 0;
+  color: var(--muted); font-size: .85rem; line-height: 1.4; }
+#activity .error { color: var(--red); }
+#activity:focus-visible { outline: 1px solid var(--text); outline-offset: -1px; }
+#archive-section { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+#archive-section .head { margin: 16px 0 0; }
+#archive-section .meta { margin-bottom: 6px; }
+#pages { flex: 1; min-height: 0; overflow-y: auto; margin: 0; padding: 0 0 12px;
+  list-style: none; }
+ul { list-style: none; padding: 0; }
+li { display: flex; align-items: baseline; gap: 12px; padding: 3px 0; }
+.site { flex: 0 0 25ch; min-width: 0; color: var(--text); text-decoration: none;
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.site:hover { text-decoration: underline; }
+.title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+         white-space: nowrap; color: var(--text); text-decoration: none; }
+.act { flex: 0 0 7ch; text-align: right; color: var(--act); }
+.act:hover { color: var(--red); }
+.date { flex: 0 0 16ch; min-width: 0; color: var(--muted); font-size: .85rem;
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-actions { display: flex; gap: 10px; flex: none; }
+.row-actions button { flex: 0 0 7ch; text-align: right; color: var(--act); }
+.row-actions .update-btn:hover { color: var(--green); }
+.row-actions .act:hover { color: var(--red); }
+button:focus-visible, a:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+@media (max-width: 650px) { form { grid-template-columns: 1fr; }
+  .clone-actions { justify-content: start; }
+  li { flex-wrap: wrap; gap: 4px 12px; }
+  .site { flex-basis: 22ch; } .title { flex-basis: 100%; order: 3; } }
+</style>
+<script>try { if (localStorage.getItem('monolith-archiver-dark') === '1') document.documentElement.dataset.theme = 'dark'; } catch (e) {}</script>
+</head><body>
+<div class="head"><h1>Monolith Archiver</h1><div class="head-actions"><button id="toggle" type="button" title="Switch to day/night">[Light]</button><button id="close" type="button" title="Stop the service and close this tab">[Close]</button></div></div>
+<div id="save-dir" class="path"></div>
+<form id="clone-form"><textarea id="url" rows="2" required placeholder="https://example.com" aria-label="URLs to archive; Enter archives, Shift+Enter inserts a newline" spellcheck="false"></textarea>
+<div class="clone-actions"><button type="submit">[Archive]</button>
+<button id="clone-as" type="button">[Archive As]</button></div></form>
+<div id="activity" role="log" aria-label="Archive log" tabindex="0"></div>
+<section id="archive-section"><div class="head"><h2>Archived</h2></div>
+<div class="meta"><span id="count" class="count"></span><span class="head-actions"><button id="update-all" type="button">Update All</button><button id="clear" type="button">Clear</button></span></div>
+<ul id="pages"></ul><div id="empty" class="empty">Empty</div></section>
+<script>
+const TOKEN=__TOKEN__, $=id=>document.getElementById(id);
+let state={pages:[],jobs:[],active:false,save_dir:''},offline=false,stopping=false,booted=false;
+const seenJobs=new Map();
+function logLine(text,failed=false){const box=$('activity'),line=document.createElement('div');line.textContent=text;if(failed)line.className='error';box.appendChild(line);while(box.childNodes.length>500)box.removeChild(box.firstChild);box.scrollTop=box.scrollHeight}
+function logJobs(jobs){for(const j of jobs){const prev=seenJobs.get(j.id),key=j.status+'\n'+j.detail;if(!booted){seenJobs.set(j.id,key);continue}if(prev!==key){seenJobs.set(j.id,key);if(!prev||prev.split('\n')[0]!==j.status){logLine(`[${j.status}] ${j.url}`,j.status==='failed');if(j.status==='failed')logLine('  '+j.detail,true)}else if(j.status==='running')logLine(`  ${j.detail}`)}}}
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+async function api(path,data={}){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Archiver-Token':TOKEN},body:JSON.stringify(data)});const j=await r.json().catch(()=>({ok:false,error:'Invalid response'}));if(!r.ok||j.ok===false)throw new Error(j.error||r.statusText);return j}
+function say(text,error=false){if(text)logLine(text,error)}
+function backendLost(){if(offline||stopping)return;offline=true;clearInterval(poll);events.close();say('Monolith Archiver service has stopped. Close this tab and restart the userscript to reopen it.')}
+function render(){
+ $('save-dir').textContent='Save to: '+state.save_dir;$('save-dir').title=state.save_dir;
+ $('count').textContent=state.pages.length+' item(s)';
+ $('pages').innerHTML=state.pages.map(item=>{const url='/page?entry='+encodeURIComponent(item.entry)+'&token='+encodeURIComponent(TOKEN);return `<li><a class="site" href="${esc(url)}" target="_blank" rel="noopener" title="${esc(item.entry)}">${esc(item.name)}</a><a class="title" href="${esc(url)}" target="_blank" rel="noopener" title="${esc(item.url)}">${esc(item.title)}</a><span class="date" title="${esc(item.date)}">${esc(item.date)}</span><span class="row-actions"><button class="update-btn" data-entry="${esc(item.entry)}">Update</button><button class="act" data-entry="${esc(item.entry)}">Remove</button></span></li>`}).join('');
+ logJobs(state.jobs);booted=true;
+ $('empty').hidden=state.pages.length>0;$('clear').disabled=!state.pages.length||state.active;
+ for(const b of document.querySelectorAll('#pages .act'))b.onclick=()=>removePage(b.dataset.entry);
+ for(const b of document.querySelectorAll('#pages .update-btn'))b.onclick=()=>updatePage(b.dataset.entry);
+}
+async function refresh(){if(stopping)return;try{const r=await fetch('/api/state',{headers:{'X-Archiver-Token':TOKEN}});state=await r.json();if(!r.ok)throw new Error(state.error);render()}catch(e){if(stopping)return;if(e instanceof TypeError)backendLost();else say(e.message,true)}}
+async function clone(text,name=null){const urls=text.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);if(!urls.length)return;if(name&&urls.length!==1)return say('Archive As accepts one URL',true);try{if(urls.length===1)await api('/api/clone',{url:urls[0],name});else await api('/api/batch',{text});$('url').value='';await refresh()}catch(e){say(e.message,true)}}
+$('clone-form').onsubmit=e=>{e.preventDefault();clone($('url').value)};
+$('url').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('clone-form').requestSubmit()}};
+$('clone-as').onclick=()=>{const text=$('url').value,urls=text.split(/\r?\n/).filter(s=>s.trim());if(urls.length!==1)return say('Archive As accepts one URL',true);const url=urls[0].trim();let host='';try{host=new URL(url.includes('://')?url:'https://'+url).hostname}catch(e){}const name=prompt('File name (without .html)',host);if(name!==null)clone(url,name)};
+async function removePage(entry){try{await api('/api/remove',{entry});await refresh()}catch(e){say(e.message,true)}}
+async function updatePage(entry){try{await api('/api/update',{entry});await refresh()}catch(e){say(e.message,true)}}
+$('update-all').onclick=async()=>{try{await api('/api/update-all');await refresh()}catch(e){say(e.message,true)}};
+$('clear').onclick=async()=>{if(!confirm('Delete all saved HTML files?'))return;try{await api('/api/clear');await refresh()}catch(e){say(e.message,true)}};
+const btn=$('toggle');function isDark(){return document.documentElement.dataset.theme==='dark'}function setMode(dark){document.documentElement.dataset.theme=dark?'dark':'light';btn.textContent=dark?'[Dark]':'[Light]';try{localStorage.setItem('monolith-archiver-dark',dark?'1':'0')}catch(e){}}btn.onclick=()=>setMode(!isDark());setMode(isDark());
+const events=new EventSource('/api/events?token='+encodeURIComponent(TOKEN));events.onerror=backendLost;
+$('close').onclick=async()=>{if(stopping)return;stopping=true;clearInterval(poll);events.close();try{await api('/api/quit')}catch(e){}window.close();say('Service stopped. You can close this tab.')};
+window.addEventListener('beforeunload',()=>{if(stopping)return;stopping=true;events.close();fetch('/api/quit',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json','X-Archiver-Token':TOKEN},body:'{}'}).catch(()=>{})});
+refresh();const poll=setInterval(refresh,2000);
+</script></body></html>"""
+
+
+def js_value(value: str) -> str:
+    return json.dumps(value).replace("<", "\\u003c")
+
+
+class AppServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address, app: App, token: str | None = None):
+        self.app = app
+        self.token = token or secrets.token_urlsafe(32)
+        self.last_seen = time.monotonic()
+        self.quit_timer = None
+        self.quit_lock = threading.Lock()
+        self.connection_lock = threading.Lock()
+        self.webui_connections = 0
+        self.disconnected_at = None
+        self.tab_timeout = TAB_TIMEOUT
+        self.disconnect_timeout = 2.0
+        super().__init__(address, Handler)
+
+    def touch(self) -> None:
+        with self.quit_lock:
+            self.last_seen = time.monotonic()
+            if self.quit_timer:
+                self.quit_timer.cancel()
+                self.quit_timer = None
+
+    def schedule_quit(self) -> None:
+        with self.quit_lock:
+            if self.quit_timer:
+                self.quit_timer.cancel()
+            self.quit_timer = threading.Timer(1.5, self.shutdown)
+            self.quit_timer.daemon = True
+            self.quit_timer.start()
+
+    def shutdown(self) -> None:
+        self.app.stopping = True
+        super().shutdown()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: AppServer
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def send_data(
+        self, status: int, data: bytes, content_type: str, csp: str | None = "ui"
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        if status >= 400:
+            self.close_connection = True
+            self.send_header("Connection", "close")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if csp == "ui":
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'unsafe-inline'; "
+                "style-src 'unsafe-inline'; connect-src 'self'; "
+                "img-src 'self' data:",
+            )
+        self.end_headers()
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            self.wfile.write(data)
+
+    def send_json(self, value: dict, status: int = 200) -> None:
+        data = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        self.send_data(status, data, "application/json; charset=utf-8")
+
+    def send_html(self, page: str, status: int = 200) -> None:
+        self.send_data(status, page.encode(), "text/html; charset=utf-8")
+
+    def query_token(self) -> bool:
+        token = parse_qs(urlsplit(self.path).query).get("token", [""])[0]
+        if secrets.compare_digest(token, self.server.token):
+            self.server.touch()
+            return True
+        self.send_json({"ok": False, "error": "Invalid local access token"}, 403)
+        return False
+
+    def authorized(self) -> bool:
+        token = self.headers.get("X-Archiver-Token", "")
+        if secrets.compare_digest(token, self.server.token):
+            self.server.touch()
+            return True
+        self.send_json({"ok": False, "error": "Invalid local access token"}, 403)
+        return False
+
+    def body(self) -> dict:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length < 0 or length > 1048576:
+            raise ValueError("Request body is too large")
+        data = self.rfile.read(length)
+        return json.loads(data.decode("utf-8")) if data else {}
+
+    def do_GET(self) -> None:
+        parsed = urlsplit(self.path)
+        params = parse_qs(parsed.query)
+        if parsed.path == "/":
+            if not self.query_token():
+                return
+            self.send_html(UI_HTML.replace("__TOKEN__", js_value(self.server.token)))
+            return
+        if parsed.path == "/page":
+            if not self.query_token():
+                return
+            try:
+                path = self.server.app.html_file(params.get("entry", [""])[0])
+                self.send_data(
+                    200,
+                    path.read_bytes(),
+                    "text/html; charset=utf-8",
+                    csp=None,
+                )
+            except Exception as exc:
+                self.send_html(
+                    "<!DOCTYPE html><title>Page not found</title><p>"
+                    + html.escape(str(exc))
+                    + "</p>",
+                    404,
+                )
+            return
+        if parsed.path == "/api/events":
+            if not self.query_token():
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            with self.server.connection_lock:
+                self.server.webui_connections += 1
+                self.server.disconnected_at = None
+            try:
+                while True:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    time.sleep(1)
+            except OSError:
+                pass
+            finally:
+                with self.server.connection_lock:
+                    self.server.webui_connections -= 1
+                    if self.server.webui_connections == 0:
+                        self.server.disconnected_at = time.monotonic()
+            return
+        if not self.authorized():
+            return
+        try:
+            if parsed.path == "/api/state":
+                self.send_json(self.server.app.snapshot())
+            else:
+                self.send_json({"ok": False, "error": "Unknown endpoint"}, 404)
+        except Exception as exc:
+            self.send_json({"ok": False, "error": str(exc)}, 400)
+
+    def do_POST(self) -> None:
+        if not self.authorized():
+            return
+        path = urlsplit(self.path).path
+        try:
+            data = self.body()
+            app = self.server.app
+            if path == "/api/quit":
+                self.server.schedule_quit()
+                self.send_json({"ok": True})
+            elif path == "/api/clone":
+                job = app.start_clone(
+                    str(data.get("url", "")), data.get("name") or None
+                )
+                self.send_json({"ok": True, "job": job.public()})
+            elif path == "/api/batch":
+                count = app.start_batch(str(data.get("text", "")))
+                self.send_json({"ok": True, "count": count})
+            elif path == "/api/update":
+                job = app.start_update(str(data.get("entry", "")))
+                self.send_json({"ok": True, "job": job.public()})
+            elif path == "/api/update-all":
+                count = app.start_update_all()
+                self.send_json({"ok": True, "count": count})
+            elif path == "/api/remove":
+                app.remove(str(data.get("entry", "")))
+                self.send_json({"ok": True})
+            elif path == "/api/clear":
+                app.clear()
+                self.send_json({"ok": True})
+            else:
+                self.send_json({"ok": False, "error": "Unknown endpoint"}, 404)
+        except Exception as exc:
+            self.send_json({"ok": False, "error": str(exc)}, 400)
+
+
+def watch_webui(server: AppServer) -> None:
+    while True:
+        with server.connection_lock:
+            connected = server.webui_connections > 0
+            disconnected_at = server.disconnected_at
+        now = time.monotonic()
+        if connected:
+            remaining = 1.0
+        elif disconnected_at is not None:
+            remaining = server.disconnect_timeout - (now - disconnected_at)
+        else:
+            remaining = server.tab_timeout - (now - server.last_seen)
+        if remaining <= 0:
+            server.shutdown()
+            return
+        time.sleep(min(0.2, remaining))
+
+
+def serve_webui(root: Path, port: int, token: str, insecure: bool) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    server = AppServer((HOST, port), App(root, insecure=insecure), token)
+    threading.Thread(target=watch_webui, args=(server,), daemon=True).start()
+
+    def terminate(signum, frame):
+        server.app.stopping = True
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    try:
+        signal.signal(signal.SIGTERM, terminate)
+        signal.signal(signal.SIGINT, terminate)
+    except (ValueError, OSError):
+        pass
+    try:
+        server.serve_forever(poll_interval=0.1)
+    finally:
+        if server.quit_timer:
+            server.quit_timer.cancel()
+        server.app.stop_all()
+        server.server_close()
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((HOST, 0))
+        return sock.getsockname()[1]
+
+
+def port_open(port: int) -> bool:
+    try:
+        with socket.create_connection((HOST, port), timeout=0.2):
+            return True
+    except OSError:
+        return False
+
+
+def start_webui(root: Path, insecure: bool = False) -> None:
+    port = free_port()
+    token = secrets.token_urlsafe(32)
+    options = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        options["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    else:
+        options["start_new_session"] = True
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "__webui__",
+            str(root),
+            str(port),
+            token,
+            "1" if insecure else "0",
+        ],
+        **options,
+    )
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if port_open(port):
+            url = f"http://{HOST}:{port}/?" + urlencode({"token": token})
+            send("open -t " + url)
+            return
+        if process.poll() is not None:
+            break
+        time.sleep(0.1)
+    stop_process(process)
+    raise RuntimeError("Could not start the Monolith Archiver server")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="monolith_archiver")
+    commands = parser.add_subparsers(dest="action", required=True)
+    clone_cmd = commands.add_parser("clone", help="archive a URL to one HTML file")
+    clone_cmd.add_argument("url", nargs="?", help="defaults to QUTE_URL")
+    clone_cmd.add_argument("--save-dir", metavar="DIRECTORY")
+    clone_cmd.add_argument("--clone-as", metavar="NAME")
+    clone_cmd.add_argument(
+        "--insecure", action="store_true", help="pass -k to monolith"
+    )
+    source = clone_cmd.add_mutually_exclusive_group()
+    source.add_argument("--import-file", metavar="FILE")
+    source.add_argument("--from-clipboard", action="store_true")
+    for action in ("list", "webui"):
+        command = commands.add_parser(action)
+        command.add_argument("--save-dir", metavar="DIRECTORY")
+        if action == "webui":
+            command.add_argument("--insecure", action="store_true")
+    args = parser.parse_args(argv)
+    if args.action == "clone":
+        batch = args.import_file or args.from_clipboard
+        if args.url and batch:
+            parser.error("URL cannot be combined with a batch source")
+        if batch and args.clone_as:
+            parser.error("--clone-as cannot be combined with a batch source")
+    return args
+
+
+def clone_one(
+    url: str, root: Path, name: str | None = None, insecure: bool = False
+) -> bool:
+    try:
+        run_clone(
+            url,
+            root,
+            entry=target_entry(normalize_url(url)[0], name),
+            overwrite=name is None,
+            insecure=insecure,
+        )
+        return True
+    except Exception as exc:
+        info(f"Monolith: archive failed for {url}: {exc}", error=True)
+        return False
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments[:1] == ["__webui__"]:
+        serve_webui(
+            Path(arguments[1]),
+            int(arguments[2]),
+            arguments[3],
+            len(arguments) > 4 and arguments[4] == "1",
+        )
+        return 0
+    args = parse_args(arguments)
+    try:
+        root = save_root(args.save_dir)
+        if args.action == "list":
+            items = archive_items(root)
+            if not items:
+                info("No saved pages")
+            for item in items:
+                info(item["entry"] + " - " + item["title"])
+            return 0
+        if args.action == "webui":
+            start_webui(root, insecure=args.insecure)
+            return 0
+        if args.import_file or args.from_clipboard:
+            urls = (
+                read_import(args.import_file)
+                if args.import_file
+                else parse_urls(clipboard_text())
+            )
+        else:
+            urls = [args.url or os.environ.get("QUTE_URL", "")]
+        info(
+            f"Monolith: archiving {len(urls)} URL(s): " + ", ".join(urls),
+            immediate=True,
+        )
+        failed = sum(
+            not clone_one(url, root, name=args.clone_as, insecure=args.insecure)
+            for url in urls
+        )
+        summary = f"Monolith: saved {len(urls) - failed} of {len(urls)} in {root}"
+        if failed:
+            summary = f"Monolith: {len(urls) - failed} saved, {failed} failed; saved in {root}"
+        info(summary)
+        return int(bool(failed))
+    except Exception as exc:
+        info("Monolith Archiver: " + str(exc), error=True)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
