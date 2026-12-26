@@ -21,23 +21,18 @@ Commands:
 
 Notes:
     clone uses QUTE_URL when URL is omitted. Mirrors are stored in
-    <save-dir>/<site-name>, defaulting to QUTE_DOWNLOAD_DIR/kage_webui/<host>
-    (~/Downloads/kage_webui without qutebrowser). --save-dir overrides that
-    root. --clone-as chooses a different single directory name. --import-file
-    and --from-clipboard read one or more URLs, one per line, and clone them
-    sequentially. list prints site name and title.
+    <save-dir>/<site-name>, defaulting to QUTE_DOWNLOAD_DIR/kage_webui/<host>;
+    --save-dir overrides that root. --clone-as chooses a different directory
+    name. --import-file and --from-clipboard read URLs one per line and clone
+    them sequentially. list prints site name and title.
 
-    webui opens a loopback-only UI with Clone and Clone As controls. Its local
-    service starts in the background like read_later and uses image_catch-style
-    tab connection tracking for reliable cleanup. Clone status appears in the
-    page because a detached service cannot reliably use the launcher's FIFO.
-    The Archived list shows site name, page title, page date, Update, and
-    Remove. Site names open the mirror directory; titles open the actual cloned
-    page. Selecting a mirror starts kage serve in a wrapped preview tab. Closing
-    the last WebUI/preview tab (or clicking Close) stops the service, active
-    clones, and previews. kage and Chrome/Chromium must be installed separately.
-    Every clone uses --max-pages 1 --no-resume to fetch only the requested page
-    and its assets.
+    webui opens a loopback-only UI with Clone and Clone As controls. The
+    Archived list shows site name, title, date, Update, and Remove. Site names
+    open the mirror directory; titles open the cloned page. Selecting a mirror
+    starts kage serve in a preview tab. Closing the last WebUI/preview tab or
+    clicking Close stops the service, clones, and previews. kage and
+    Chrome/Chromium must be installed separately. Every clone uses
+    --max-pages 1 --no-resume.
 """
 
 from __future__ import annotations

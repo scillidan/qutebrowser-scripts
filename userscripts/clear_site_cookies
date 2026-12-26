@@ -13,14 +13,12 @@ Commands:
     :spawn --userscript clear_site_cookies
 
 Notes:
-    Cookies are deleted through qutebrowser's DevTools protocol (QUTE_CDP_PORT,
-    default 9222), because a running browser writes its in-memory cookies back
-    over direct database edits on exit. If no browser answers on CDP, the
-    cookie database is edited directly as a fallback. Whitelist: one host per
-    line in <data dir>/site_cookie_whitelist.txt; blank lines and # comments
-    are ignored, a leading dot or *. is accepted, and a whitelisted host also
-    protects its subdomains. SITE_COOKIE_DB and SITE_COOKIE_WHITELIST override
-    the default cookie database and whitelist paths.
+    Cookies are deleted through CDP (QUTE_CDP_PORT, default 9222), falling
+    back to editing the cookie database directly if no browser answers:
+    a running browser rewrites in-memory cookies on exit. Whitelist: one host
+    per line in <data dir>/site_cookie_whitelist.txt; blank lines and #
+    comments are ignored, and a leading dot or *. also protects subdomains.
+    SITE_COOKIE_DB and SITE_COOKIE_WHITELIST override the default paths.
 """
 
 import contextlib

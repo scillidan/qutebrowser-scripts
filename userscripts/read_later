@@ -20,16 +20,12 @@ Commands:
 
 Notes:
     With no action, add is the default: it saves the current page to the queue
-    and closes the tab. webui opens a loopback-only (127.0.0.1) local web UI in
-    a new tab, starting its server on demand; closing the webui tab or
-    navigating away stops it after a 1.5-second debounce (F5 or redirects
-    cancel it), so no background process stays running between uses. list
-    prints queued items to qutebrowser's message bar. serve runs the server
-    directly and is normally started automatically by webui.
-    Port precedence: --port / -p / positional number > READ_LATER_PORT >
-    default 8765. The queue is stored in QUTE_DATA_DIR/read-later.json
-    (READ_LATER_QUEUE overrides it); the web UI supports opening items,
-    deleting single items, and clearing all items.
+    and closes the tab. webui opens a loopback-only UI in a new tab; closing
+    or navigating away stops its server. list prints queued items to the
+    message bar. serve runs the server directly. Port precedence: --port / -p
+    / positional number > READ_LATER_PORT > 8765. The queue is stored in
+    QUTE_DATA_DIR/read-later.json (READ_LATER_QUEUE overrides it); the UI
+    opens, deletes, and clears items.
 """
 
 import argparse

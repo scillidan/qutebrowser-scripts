@@ -15,12 +15,10 @@ Commands:
         [--port [PORT]] [--cdp] [--save-dir DIRECTORY] [--filename NAME]
 
 Notes:
-    By default, exports cookies related to the current page's host; --all
-    exports every cookie. Files go to QUTE_DOWNLOAD_DIR unless --save-dir is
-    given; --filename overrides the generated filename.
-    --port reads the running browser over CDP; without it, the local cookie
-    database is used and content.cookies.store must be True. Exported cookies
-    are login credentials and must be protected.
+    By default, exports cookies for the current page's host; --all exports
+    every cookie. --filename overrides the generated filename. --port reads
+    the running browser over CDP; otherwise the local cookie database is used
+    and content.cookies.store must be True. Exported cookies are credentials.
 """
 
 import argparse

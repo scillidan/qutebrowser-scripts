@@ -1,13 +1,18 @@
 # qutebrowser-scripts
 
-## Installation example
+## Installation
+
+Declare extensionless userscript names or greasemonkey `<name>.js` files in `user.txt` (`#` comments and blank lines are ignored), then run:
 
 ```sh
-# just
-just install yank_select_as_markdown
+just sync
+just install [--all | <name> ...]
+just uninstall [--all | <name> ...]
 ```
 
-Add the following to `config.py` of qutebrowser:
+The installer creates links where possible. On Windows, when native symlinks are unavailable, userscripts get the extensionless stub and `.cmd` shim, and greasemonkey scripts are copied. Greasemonkey entries install into `<config>/greasemonkey`.
+
+Add bindings to qutebrowser's `config.py`, for example:
 
 ```py
 config.bind(",ys", "spawn --userscript yank_select_as_markdown")
@@ -17,4 +22,4 @@ config.bind(",ys", "spawn --userscript yank_select_as_markdown")
 
 qutebrowser sets `QUTE_CONFIG_DIR` itself when it launches a userscript, pointing at its active config directory. It does **not** read `QUTE_CONFIG_DIR` on startup, so setting it as an environment variable does not move the config directory and does not load a `config.py` from another location.
 
-`install.py` uses it as the userscript target when present; make sure it points at the real config directory (or unset it and rely on the platform default).
+`user.sh` uses it as the userscript target when present; make sure it points at the real config directory (or unset it and rely on the default path).

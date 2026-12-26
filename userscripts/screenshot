@@ -14,15 +14,11 @@ Commands:
     :spawn --userscript screenshot --open-with feh
 
 Notes:
-    Automatic saving is the default; --auto-save makes that choice explicit.
-    --save-as captures a temporary file and opens qutebrowser's native save-as
-    flow, initially suggesting QUTE_DOWNLOAD_DIR. --open-with saves first, then
-    starts the named viewer from PATH after the screenshot command. Without
-    --save-dir, automatic saving uses
-    QUTE_DOWNLOAD_DIR. The output directory supports environment variables and
-    is created automatically. Output is named screenshot-<unix-timestamp>.png;
-    captures within the same second overwrite the same file because the
-    qutebrowser command uses --force.
+    Auto-save is the default; --auto-save makes that explicit. --save-as
+    captures a temporary file and opens qutebrowser's native save-as flow.
+    --open-with saves first, then starts the named viewer from PATH. Output is
+    named screenshot-<unix-timestamp>.png; captures within the same second
+    overwrite the same file because the qutebrowser command uses --force.
 """
 
 import argparse

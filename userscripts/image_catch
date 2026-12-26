@@ -16,15 +16,9 @@ Commands:
     :spawn --userscript image_catch --webui --save-dir '$HOME/Pictures/qutebrowser'
 
 Notes:
-    --webui starts a loopback-only local server and opens the native, embedded
-    WebUI in a new tab. Without it, the script prints CLI help instead. The
-    service stops jobs and exits about 2 seconds after the last WebUI tab
-    disconnects, with a 90-second startup timeout; normal tab-close commands
-    need no special guard.
-    Downloads use QUTE_DOWNLOAD_DIR unless --save-dir is given, falling back
-    to ~/Downloads. Paths expand environment variables and ~. QUTE_CDP_PORT
-    overrides CDP port 9222; IMAGE_CATCH_STATE_DIR overrides the state
-    directory. On Windows install.py creates the .cmd shim.
+    --webui starts a loopback-only server and opens the embedded WebUI in a
+    new tab; without it, the script prints CLI help. QUTE_CDP_PORT overrides
+    CDP port 9222; IMAGE_CATCH_STATE_DIR overrides the state directory.
     Only download or reuse images you are authorized to use. Never expose the
     CDP endpoint to a network.
 """

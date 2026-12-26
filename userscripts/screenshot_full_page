@@ -19,16 +19,13 @@ Commands:
     :spawn --userscript screenshot_full_page --format pdf
 
 Notes:
-    Automatic saving is the default; --auto-save makes that choice explicit.
-    --save-as captures a temporary file and opens qutebrowser's native save-as
-    flow. --open-with saves first, then starts the named viewer from PATH.
-    --preview-in-tab instead creates a temporary file and opens it in a new
-    qutebrowser tab; use the image's context menu to save it. --save-as and the
-    context menu use qutebrowser's download directory as the initial location.
-    Save directories expand environment variables and ~; parent
-    directories are created automatically. QUTE_CDP_PORT overrides CDP port
-    9222. On Windows install.py creates the .cmd shim.
-    Keep the CDP endpoint loopback-only; never expose it to a network.
+    Auto-save is the default; --auto-save makes that explicit. --save-as
+    captures a temporary file and opens qutebrowser's native save-as flow.
+    --open-with saves first, then starts the named viewer from PATH.
+    --preview-in-tab opens a temporary file in a new tab; --save-as and that
+    tab's context menu start from qutebrowser's download directory. Save
+    directories expand environment variables and ~. QUTE_CDP_PORT overrides
+    CDP port 9222. Keep the CDP endpoint loopback-only.
 """
 
 from __future__ import annotations

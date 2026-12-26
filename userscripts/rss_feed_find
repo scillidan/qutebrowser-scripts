@@ -20,9 +20,8 @@ Commands:
 
 Feed URLs are printed one per line and yanked in qutebrowser. No WebUI or HTML
 report is created. --auto-save downloads one feed directly and packs multiple
-feeds into ZIP; --save-as uses qutebrowser's native save prompt instead. The
-automatic save directory defaults to QUTE_DOWNLOAD_DIR. Existing files are
-never replaced. Downloads use no browser cookies.
+feeds into ZIP; --save-as uses qutebrowser's native save prompt instead.
+Existing files are never replaced. Downloads use no browser cookies.
 """
 
 from __future__ import annotations

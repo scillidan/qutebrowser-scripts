@@ -15,10 +15,9 @@ Commands:
     :spawn --userscript yank_select_as_markdown --save-dir '$HOME/Documents'
 
 Notes:
-    Automatic saving is the default and uses QUTE_DOWNLOAD_DIR unless
-    --save-dir redirects it. --save-as opens qutebrowser's native save prompt;
+    Auto-save is the default. --save-as opens qutebrowser's save prompt;
     --yank copies to the clipboard without saving. With a selection, converts
-    it to Markdown; otherwise, prompts for an element with hints. Uses
+    it to Markdown; otherwise prompts for an element with hints. Uses
     markdownify, with pandoc as a fallback.
 """
 
