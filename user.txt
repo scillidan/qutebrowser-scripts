@@ -1,7 +1,7 @@
 clear_site_cookies
 get_cookies
 image_catch
-kage_webui
+kage_archiver
 read_later
 rss_feed_find
 screenshot

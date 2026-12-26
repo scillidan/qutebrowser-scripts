@@ -36,9 +36,21 @@ class FakeProcess:
         self.returncode = -9
 
 
-class KageWebUITest(unittest.TestCase):
+class KageArchiverTest(unittest.TestCase):
+    def test_default_root_prefers_new_and_falls_back_to_legacy(self):
+        module = load("kage_archiver")
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            with mock.patch.dict(os.environ, {"QUTE_DOWNLOAD_DIR": directory}):
+                self.assertEqual(base / "kage_archiver", module.save_root(None))
+                legacy = base / "kage_webui"
+                legacy.mkdir()
+                self.assertEqual(legacy, module.save_root(None))
+                (base / "kage_archiver").mkdir()
+                self.assertEqual(base / "kage_archiver", module.save_root(None))
+
     def test_default_root_and_clone_messages(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         with tempfile.TemporaryDirectory() as directory:
             fifo = Path(directory) / "fifo"
             with (
@@ -52,7 +64,7 @@ class KageWebUITest(unittest.TestCase):
                 mock.patch.object(module, "qute_ipc", return_value=False),
             ):
                 result = module.main(["clone", "https://example.com"])
-            expected = Path(directory).resolve() / "kage_webui"
+            expected = Path(directory).resolve() / "kage_archiver"
             run.assert_called_once_with("https://example.com", expected, name=None)
             self.assertEqual(0, result)
             lines = fifo.read_text("utf-8").splitlines()
@@ -63,9 +75,9 @@ class KageWebUITest(unittest.TestCase):
             self.assertNotIn("started", result_message.lower())
 
     def test_clone_start_notice_runs_via_ipc_without_config_message_info(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         self.assertIn(
-            'config.bind(",kc", "spawn --userscript kage_webui clone")',
+            'config.bind(",kc", "spawn --userscript kage_archiver clone")',
             module.__doc__,
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -89,7 +101,7 @@ class KageWebUITest(unittest.TestCase):
             self.assertIn("saved 1 of 1", lines[0])
 
     def test_clone_limits_to_the_requested_page_and_handles_ports(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         process = FakeProcess()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -125,7 +137,7 @@ class KageWebUITest(unittest.TestCase):
             self.assertEqual("127.0.0.1", item["name"])
 
     def test_clone_as_uses_custom_name_and_saves_title(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
 
@@ -148,7 +160,7 @@ class KageWebUITest(unittest.TestCase):
             self.assertEqual("index.html", item["entry"])
 
     def test_from_clipboard_sends_one_start_message_with_all_urls(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         with tempfile.TemporaryDirectory() as directory:
             with (
                 mock.patch.object(
@@ -176,7 +188,7 @@ class KageWebUITest(unittest.TestCase):
             self.assertNotIn("started", messages[1].lower())
 
     def test_same_host_archives_all_pages_with_legacy_metadata(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         with tempfile.TemporaryDirectory() as directory:
             mirror = Path(directory) / "example.com"
             for entry, title in (("one", "First"), ("two", "Second")):
@@ -199,7 +211,7 @@ class KageWebUITest(unittest.TestCase):
             self.assertTrue((mirror / "two" / "index.html").is_file())
 
     def test_import_file_clones_each_nonblank_line(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "urls.txt"
             source.write_text(
@@ -218,7 +230,7 @@ class KageWebUITest(unittest.TestCase):
             self.assertEqual("https://two.example", clone.call_args_list[1].args[0])
 
     def test_list_prints_site_name_and_title(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             mirror = root / "a.test"
@@ -234,7 +246,7 @@ class KageWebUITest(unittest.TestCase):
             )
 
     def test_webui_launches_detached_server_with_unquoted_url(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             fifo = root / "fifo"
@@ -261,7 +273,7 @@ class KageWebUITest(unittest.TestCase):
             self.assertFalse(process.terminated)
 
     def test_webui_clone_reports_status_and_completion(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
 
         def clone(url, root, job, name=None, update=False):
             (root / job.name).mkdir(parents=True)
@@ -282,7 +294,7 @@ class KageWebUITest(unittest.TestCase):
             self.assertEqual("done", app.snapshot()["jobs"][0]["status"])
 
     def test_import_runs_sequentially_and_reports_failures(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         active = []
 
         def clone(app, job):
@@ -314,7 +326,7 @@ class KageWebUITest(unittest.TestCase):
             )
 
     def test_preview_opens_seed_entry_and_stops_process(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             mirror = root / "example.com"
@@ -337,7 +349,7 @@ class KageWebUITest(unittest.TestCase):
             self.assertEqual({}, app.previews)
 
     def test_remove_rejects_paths_outside_the_reading_list(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "mirrors"
             root.mkdir()
@@ -349,7 +361,7 @@ class KageWebUITest(unittest.TestCase):
             self.assertTrue(outside.exists())
 
     def test_http_ui_has_read_later_style_archived_controls(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         with tempfile.TemporaryDirectory() as directory:
             app = module.App(Path(directory))
             server = module.AppServer(("127.0.0.1", 0), app)
@@ -366,7 +378,7 @@ class KageWebUITest(unittest.TestCase):
                 for control in (
                     "Archived",
                     "Clone As",
-                    "kage-webui-dark",
+                    "kage-archiver-dark",
                     'class="site"',
                     'class="title"',
                     '<textarea id="url" rows="2"',
@@ -408,7 +420,7 @@ class KageWebUITest(unittest.TestCase):
                 server.server_close()
 
     def test_sse_disconnect_watchdog_stops_service(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         with tempfile.TemporaryDirectory() as directory:
             app = module.App(Path(directory))
             server = module.AppServer(("127.0.0.1", 0), app)
@@ -437,7 +449,7 @@ class KageWebUITest(unittest.TestCase):
             server.server_close()
 
     def test_preview_entry_cannot_escape_mirror(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "example.com").mkdir()
@@ -447,7 +459,7 @@ class KageWebUITest(unittest.TestCase):
                 app.start_preview("example.com", "../outside.html")
 
     def test_quit_timer_cancels_on_touch_and_shuts_down(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         with tempfile.TemporaryDirectory() as directory:
             app = module.App(Path(directory))
             server = module.AppServer(("127.0.0.1", 0), app)
@@ -480,7 +492,7 @@ class KageWebUITest(unittest.TestCase):
             server.server_close()
 
     def test_webui_batch_and_clipboard_support_multiple_urls_of_same_host(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         cloned = []
 
         def fake_run_clone(url, root, job=None, name=None, update=False):
@@ -539,7 +551,7 @@ class KageWebUITest(unittest.TestCase):
             self.assertEqual(4, len(cloned))
 
     def test_cli_import_file_and_clipboard_save_multiple_urls_of_same_host(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
 
         def fake_run_clone(url, root, name=None):
             folder = module.default_site_name(url)
@@ -578,7 +590,7 @@ class KageWebUITest(unittest.TestCase):
             self.assertEqual(4, len(module.App(root).items()))
 
     def test_remove_deletes_page_assets_and_empty_dirs_but_keeps_shared_files(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             mirror = root / "example.com"
@@ -628,7 +640,7 @@ class KageWebUITest(unittest.TestCase):
             )
 
     def test_page_date_extracts_page_supplied_time_only(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         cases = [
             (
                 '<meta content="2025-03-04T10:20:00Z"'
@@ -657,7 +669,7 @@ class KageWebUITest(unittest.TestCase):
             self.assertEqual("2025-03-04 10:20", items[0]["date"])
 
     def test_update_and_update_all_refresh_existing_mirror_entries(self):
-        module = load("kage_webui")
+        module = load("kage_archiver")
         calls = []
 
         def fake_run_clone(url, root, job=None, name=None, update=False):

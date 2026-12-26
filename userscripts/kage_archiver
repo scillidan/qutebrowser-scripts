@@ -8,20 +8,21 @@
 """Clone and read offline pages with kage from qutebrowser.
 
 Config (recommended):
-    config.bind(",kc", "spawn --userscript kage_webui clone")
-    config.bind(",kl", "spawn --userscript kage_webui list")
-    config.bind(",kw", "spawn --userscript kage_webui webui")
+    config.bind(",kc", "spawn --userscript kage_archiver clone")
+    config.bind(",kl", "spawn --userscript kage_archiver list")
+    config.bind(",kw", "spawn --userscript kage_archiver webui")
 
 Commands:
-    :spawn --userscript kage_webui clone [URL] [--clone-as SITE_NAME] [--save-dir DIRECTORY]
-    :spawn --userscript kage_webui clone --import-file FILE [--save-dir DIRECTORY]
-    :spawn --userscript kage_webui clone --from-clipboard [--save-dir DIRECTORY]
-    :spawn --userscript kage_webui list [--save-dir DIRECTORY]
-    :spawn --userscript kage_webui webui [--save-dir DIRECTORY]
+    :spawn --userscript kage_archiver clone [URL] [--clone-as SITE_NAME] [--save-dir DIRECTORY]
+    :spawn --userscript kage_archiver clone --import-file FILE [--save-dir DIRECTORY]
+    :spawn --userscript kage_archiver clone --from-clipboard [--save-dir DIRECTORY]
+    :spawn --userscript kage_archiver list [--save-dir DIRECTORY]
+    :spawn --userscript kage_archiver webui [--save-dir DIRECTORY]
 
 Notes:
     clone uses QUTE_URL when URL is omitted. Mirrors are stored in
-    <save-dir>/<site-name>, defaulting to QUTE_DOWNLOAD_DIR/kage_webui/<host>;
+    <save-dir>/<site-name>, defaulting to QUTE_DOWNLOAD_DIR/kage_archiver/<host>
+    (falling back to the legacy kage_webui root if only it exists);
     --save-dir overrides that root. --clone-as chooses a different directory
     name. --import-file and --from-clipboard read URLs one per line and clone
     them sequentially. list prints site name and title.
@@ -117,7 +118,11 @@ def save_root(value: str | None) -> Path:
     if value:
         return Path(os.path.expandvars(value)).expanduser().resolve()
     base = os.environ.get("QUTE_DOWNLOAD_DIR") or str(Path.home() / "Downloads")
-    return Path(os.path.expandvars(base)).expanduser().resolve() / "kage_webui"
+    root = Path(os.path.expandvars(base)).expanduser().resolve()
+    legacy = root / "kage_webui"
+    if legacy.is_dir() and not (root / "kage_archiver").exists():
+        return legacy
+    return root / "kage_archiver"
 
 
 def normalize_url(value: str) -> tuple[str, str]:
@@ -526,7 +531,7 @@ def run_clone(
     if custom and target.exists() and not update:
         raise ValueError("Site name already exists: " + name)
     # Clone into an isolated temp dir so partial mirrors never appear in the list.
-    with tempfile.TemporaryDirectory(prefix="kage-webui-") as directory:
+    with tempfile.TemporaryDirectory(prefix="kage-archiver-") as directory:
         temporary = Path(directory)
         mirror = clone_process(url, temporary, job)
         pages = html_files(mirror)
@@ -649,7 +654,7 @@ class App:
         job_name = site_name(name) if name is not None else default_site_name(url)
         with self.lock:
             if self.stopping:
-                raise RuntimeError("Kage WebUI is stopping")
+                raise RuntimeError("Kage Archiver is stopping")
             if self.importing and not during_import:
                 raise RuntimeError("Wait for the active import to finish")
             # Batch jobs run sequentially in _batch, so same-host pages may queue together.
@@ -699,7 +704,7 @@ class App:
         urls = parse_urls(text)
         with self.lock:
             if self.stopping:
-                raise RuntimeError("Kage WebUI is stopping")
+                raise RuntimeError("Kage Archiver is stopping")
             if self.active():
                 raise RuntimeError(
                     "Wait for active clones to finish before starting a batch"
@@ -739,7 +744,7 @@ class App:
             raise ValueError("No saved pages with a source URL to update")
         with self.lock:
             if self.stopping:
-                raise RuntimeError("Kage WebUI is stopping")
+                raise RuntimeError("Kage Archiver is stopping")
             if self.active():
                 raise RuntimeError(
                     "Wait for active clones to finish before updating all"
@@ -842,7 +847,7 @@ class App:
 
     def start_preview(self, host: str, entry: str = "") -> Preview:
         if self.stopping:
-            raise RuntimeError("Kage WebUI is stopping")
+            raise RuntimeError("Kage Archiver is stopping")
         path = self.page(host)
         if entry:
             try:
@@ -929,7 +934,7 @@ class App:
 UI_HTML = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Kage WebUI</title><link rel="icon" href="data:,"><style>
+<title>Kage Archiver</title><link rel="icon" href="data:,"><style>
 :root { color-scheme: light; --bg: #fff; --text: #222; --muted: #888;
        --act: #999; --green: #007a4d; --red: #b42318; --border: #ddd;
        --sb-track: #eee; --sb-thumb: #222; scrollbar-color: var(--sb-thumb) var(--sb-track); scrollbar-width: thin; }
@@ -995,9 +1000,9 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--green); outline
   li { flex-wrap: wrap; gap: 4px 12px; }
   .site { flex-basis: 22ch; } .title { flex-basis: 100%; order: 3; } }
 </style>
-<script>try { if (localStorage.getItem('kage-webui-dark') === '1') document.documentElement.dataset.theme = 'dark'; } catch (e) {}</script>
+<script>try { if (localStorage.getItem('kage-archiver-dark') === '1') document.documentElement.dataset.theme = 'dark'; } catch (e) {}</script>
 </head><body>
-<div class="head"><h1>Kage WebUI</h1><div class="head-actions"><button id="toggle" type="button" title="Switch to day/night">[Light]</button><button id="close" type="button" title="Stop the service and close this tab">[Close]</button></div></div>
+<div class="head"><h1>Kage Archiver</h1><div class="head-actions"><button id="toggle" type="button" title="Switch to day/night">[Light]</button><button id="close" type="button" title="Stop the service and close this tab">[Close]</button></div></div>
 <div id="save-dir" class="path"></div>
 <form id="clone-form"><textarea id="url" rows="2" required placeholder="https://example.com" aria-label="URLs to clone; Enter clones, Shift+Enter inserts a newline" spellcheck="false"></textarea>
 <div class="clone-actions"><button type="submit">[Clone]</button>
@@ -1015,7 +1020,7 @@ function logJobs(jobs){for(const j of jobs){const prev=seenJobs.get(j.id),key=j.
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function api(path,data={}){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Kage-Token':TOKEN},body:JSON.stringify(data)});const j=await r.json().catch(()=>({ok:false,error:'Invalid response'}));if(!r.ok||j.ok===false)throw new Error(j.error||r.statusText);return j}
 function say(text,error=false){if(text)logLine(text,error)}
-function backendLost(){if(offline||stopping)return;offline=true;clearInterval(poll);events.close();say('Kage WebUI service has stopped. Close this tab and restart the userscript to reopen it.')}
+function backendLost(){if(offline||stopping)return;offline=true;clearInterval(poll);events.close();say('Kage Archiver service has stopped. Close this tab and restart the userscript to reopen it.')}
 function render(){
  $('save-dir').textContent='Save to: '+state.save_dir;$('save-dir').title=state.save_dir;
  $('count').textContent=state.pages.length+' item(s)';
@@ -1034,7 +1039,7 @@ async function removePage(host,entry){try{await api('/api/remove',{host,entry});
 async function updatePage(host,entry){try{await api('/api/update',{host,entry});await refresh()}catch(e){say(e.message,true)}}
 $('update-all').onclick=async()=>{try{await api('/api/update-all');await refresh()}catch(e){say(e.message,true)}};
 $('clear').onclick=async()=>{if(!confirm('Delete all saved mirrors?'))return;try{await api('/api/clear');await refresh()}catch(e){say(e.message,true)}};
-const btn=$('toggle');function isDark(){return document.documentElement.dataset.theme==='dark'}function setMode(dark){document.documentElement.dataset.theme=dark?'dark':'light';btn.textContent=dark?'[Dark]':'[Light]';try{localStorage.setItem('kage-webui-dark',dark?'1':'0')}catch(e){}}btn.onclick=()=>setMode(!isDark());setMode(isDark());
+const btn=$('toggle');function isDark(){return document.documentElement.dataset.theme==='dark'}function setMode(dark){document.documentElement.dataset.theme=dark?'dark':'light';btn.textContent=dark?'[Dark]':'[Light]';try{localStorage.setItem('kage-archiver-dark',dark?'1':'0')}catch(e){}}btn.onclick=()=>setMode(!isDark());setMode(isDark());
 const events=new EventSource('/api/events?token='+encodeURIComponent(TOKEN));events.onerror=backendLost;
 $('close').onclick=async()=>{if(stopping)return;stopping=true;clearInterval(poll);events.close();try{await api('/api/quit')}catch(e){}window.close();say('Service stopped. You can close this tab.')};
 window.addEventListener('beforeunload',()=>{if(stopping)return;stopping=true;events.close();fetch('/api/quit',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json','X-Kage-Token':TOKEN},body:'{}'}).catch(()=>{})});
@@ -1050,7 +1055,7 @@ header { box-sizing: border-box; height: 42px; padding: 12px; display: flex;
          gap: 20px; border-bottom: 1px solid #888; }
 header span { flex: 1; } iframe { width: 100%; height: calc(100% - 42px);
 border: 0; } a { color: inherit; }
-</style></head><body><header><a id="home" href="#">Kage WebUI</a>
+</style></head><body><header><a id="home" href="#">Kage Archiver</a>
 <strong>__HOST__</strong><span id="status" role="status">Starting kage serve…</span>
 </header><iframe id="page" src="__URL__" title="Offline page"></iframe>
 <script>
@@ -1058,8 +1063,8 @@ const TOKEN=__TOKEN__,ID=__ID__,$=id=>document.getElementById(id);
 let stopping=false;
 $('home').href='/?token='+encodeURIComponent(TOKEN);
 function stopped(message){$('status').textContent=message;$('page').hidden=true}
-async function check(){if(stopping)return;try{const r=await fetch('/api/preview?id='+encodeURIComponent(ID),{headers:{'X-Kage-Token':TOKEN}});const j=await r.json();if(!r.ok)throw new Error(j.error);if(!j.running)stopped('kage server stopped'+(j.code===null?'':' with code '+j.code)+'. Close this tab or return to Kage WebUI.')}catch(e){if(!stopping)$('status').textContent='Kage WebUI service is not running; preview server may be closed.'}}
-const events=new EventSource('/api/events?token='+encodeURIComponent(TOKEN));events.onerror=()=>{if(!stopping)$('status').textContent='Kage WebUI service connection closed.'};
+async function check(){if(stopping)return;try{const r=await fetch('/api/preview?id='+encodeURIComponent(ID),{headers:{'X-Kage-Token':TOKEN}});const j=await r.json();if(!r.ok)throw new Error(j.error);if(!j.running)stopped('kage server stopped'+(j.code===null?'':' with code '+j.code)+'. Close this tab or return to Kage Archiver.')}catch(e){if(!stopping)$('status').textContent='Kage Archiver service is not running; preview server may be closed.'}}
+const events=new EventSource('/api/events?token='+encodeURIComponent(TOKEN));events.onerror=()=>{if(!stopping)$('status').textContent='Kage Archiver service connection closed.'};
 window.addEventListener('beforeunload',()=>{stopping=true;events.close();fetch('/api/preview-close',{method:'POST',keepalive: true,headers:{'Content-Type':'application/json','X-Kage-Token':TOKEN},body:JSON.stringify({id:ID})})});
 check();setInterval(check,2000);
 </script></body></html>"""
@@ -1363,11 +1368,11 @@ def start_webui(root: Path) -> None:
             break
         time.sleep(0.1)
     stop_process(process)
-    raise RuntimeError("Could not start the Kage WebUI server")
+    raise RuntimeError("Could not start the Kage Archiver server")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="kage_webui")
+    parser = argparse.ArgumentParser(prog="kage_archiver")
     commands = parser.add_subparsers(dest="action", required=True)
     clone_cmd = commands.add_parser("clone", help="clone a URL")
     clone_cmd.add_argument("url", nargs="?", help="defaults to QUTE_URL")
@@ -1439,7 +1444,7 @@ def main(argv: list[str] | None = None) -> int:
         info(summary)
         return int(bool(failed))
     except Exception as exc:
-        info("Kage WebUI: " + str(exc), error=True)
+        info("Kage Archiver: " + str(exc), error=True)
         return 1
 
 
