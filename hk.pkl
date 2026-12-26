@@ -1,0 +1,15 @@
+amends "hk:/Config.pkl"
+
+fail_fast = false
+
+steps {
+  ["ruff-check"] {
+    check = "uvx ruff check ."
+    fix = "uvx ruff check --fix ."
+  }
+  ["ruff-format"] {
+    check = "uvx ruff format --check ."
+    fix = "uvx ruff format ."
+    depends = "ruff-check"
+  }
+}
