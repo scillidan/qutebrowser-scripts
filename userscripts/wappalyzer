@@ -9,7 +9,7 @@ Install wappalyzer separately (not a PEP 723 dependency):
     uv tool install -U wappalyzer
 
 Config (recommended):
-    config.bind(",wp", "spawn --userscript wappalyzer")
+    config.bind(",wpz", "spawn --userscript wappalyzer")
 
 Commands:
     :spawn --userscript wappalyzer

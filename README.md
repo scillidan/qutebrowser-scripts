@@ -15,8 +15,14 @@ The installer creates links where possible. On Windows, when native symlinks are
 Add bindings to qutebrowser's `config.py`, for example:
 
 ```py
-config.bind(",ys", "spawn --userscript yank_select_as_markdown")
+config.bind(",rff", "spawn --userscript rss_feed_find")
+config.bind(",wpz", "spawn --userscript wappalyzer")
+# HLS/DASH playlist URLs (.m3u8/.mpd); network capture needs CDP:
+c.qt.args.append("remote-debugging-port=9222")
+config.bind(",slf", "spawn --userscript stream_link_find")
 ```
+
+`stream_link_find` only finds playlists (plus `--auto-save` / `--save-as` to save the `.m3u8`/`.mpd` text), never media segments. Use `--reload` to reload the page and capture playlists loaded on startup.
 
 ## Notes
 
