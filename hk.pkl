@@ -1,15 +1,17 @@
 amends "hk:/Config.pkl"
+import "hk:/Builtins.pkl"
 
 fail_fast = false
 
 steps {
-  ["ruff-check"] {
-    check = "uvx ruff check ."
-    fix = "uvx ruff check --fix ."
-  }
-  ["ruff-format"] {
-    check = "uvx ruff format --check ."
-    fix = "uvx ruff format ."
-    depends = "ruff-check"
-  }
+  ["trailing-whitespace"] = Builtins.trailing_whitespace
+  ["newlines"] = Builtins.newlines
+  ["merge-conflict"] = Builtins.check_merge_conflict
+  ["large-files"] = Builtins.check_added_large_files
+
+  ["ruff"] = Builtins.ruff
+  ["ruff-format"] = (Builtins.ruff_format) { depends = "ruff" }
+
+  ["eslint"] = Builtins.eslint
+  ["oxfmt"] = (Builtins.oxfmt) { depends = "eslint" }
 }
