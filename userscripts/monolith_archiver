@@ -8,19 +8,19 @@
 """Archive single pages as self-contained HTML files with monolith from qutebrowser.
 
 Config (recommended):
-    config.bind(",mc", "spawn --userscript monolith_archiver clone")
+    config.bind(",ma", "spawn --userscript monolith_archiver add")
     config.bind(",ml", "spawn --userscript monolith_archiver list")
     config.bind(",mw", "spawn --userscript monolith_archiver webui")
 
 Commands:
-    :spawn --userscript monolith_archiver clone [URL] [--clone-as NAME] [--save-dir DIRECTORY] [--insecure]
-    :spawn --userscript monolith_archiver clone --import-file FILE [--save-dir DIRECTORY] [--insecure]
-    :spawn --userscript monolith_archiver clone --from-clipboard [--save-dir DIRECTORY] [--insecure]
+    :spawn --userscript monolith_archiver add [URL] [--clone-as NAME] [--save-dir DIRECTORY] [--insecure]
+    :spawn --userscript monolith_archiver add --import-file FILE [--save-dir DIRECTORY] [--insecure]
+    :spawn --userscript monolith_archiver add --from-clipboard [--save-dir DIRECTORY] [--insecure]
     :spawn --userscript monolith_archiver list [--save-dir DIRECTORY]
     :spawn --userscript monolith_archiver webui [--save-dir DIRECTORY] [--insecure]
 
 Notes:
-    clone uses QUTE_URL when URL is omitted. Each page is stored as one HTML file
+    add uses QUTE_URL when URL is omitted. Each page is stored as one HTML file
     under --save-dir (default QUTE_DOWNLOAD_DIR/monolith_archiver); --clone-as
     picks a file name without needing .html. Pages are archived with JavaScript
     removed (-j), network access isolated (-I), and noscript unwrapped (-n), so
@@ -1102,14 +1102,12 @@ def start_webui(root: Path, insecure: bool = False) -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="monolith_archiver")
     commands = parser.add_subparsers(dest="action", required=True)
-    clone_cmd = commands.add_parser("clone", help="archive a URL to one HTML file")
-    clone_cmd.add_argument("url", nargs="?", help="defaults to QUTE_URL")
-    clone_cmd.add_argument("--save-dir", metavar="DIRECTORY")
-    clone_cmd.add_argument("--clone-as", metavar="NAME")
-    clone_cmd.add_argument(
-        "--insecure", action="store_true", help="pass -k to monolith"
-    )
-    source = clone_cmd.add_mutually_exclusive_group()
+    add_cmd = commands.add_parser("add", help="archive a URL to one HTML file")
+    add_cmd.add_argument("url", nargs="?", help="defaults to QUTE_URL")
+    add_cmd.add_argument("--save-dir", metavar="DIRECTORY")
+    add_cmd.add_argument("--clone-as", metavar="NAME")
+    add_cmd.add_argument("--insecure", action="store_true", help="pass -k to monolith")
+    source = add_cmd.add_mutually_exclusive_group()
     source.add_argument("--import-file", metavar="FILE")
     source.add_argument("--from-clipboard", action="store_true")
     for action in ("list", "webui"):
@@ -1118,7 +1116,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         if action == "webui":
             command.add_argument("--insecure", action="store_true")
     args = parser.parse_args(argv)
-    if args.action == "clone":
+    if args.action == "add":
         batch = args.import_file or args.from_clipboard
         if args.url and batch:
             parser.error("URL cannot be combined with a batch source")

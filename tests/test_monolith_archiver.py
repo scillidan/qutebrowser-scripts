@@ -67,7 +67,7 @@ class MonolithArchiverTest(unittest.TestCase):
                 mock.patch.object(module, "spawn_monolith", side_effect=spawn),
                 mock.patch.object(module, "qute_ipc", return_value=False),
             ):
-                self.assertEqual(0, module.main(["clone", "example.com/post"]))
+                self.assertEqual(0, module.main(["add", "example.com/post"]))
             root = Path(directory).resolve() / "monolith_archiver"
             files = list(root.glob("*.html"))
             self.assertEqual(1, len(files))
@@ -83,6 +83,13 @@ class MonolithArchiverTest(unittest.TestCase):
             self.assertEqual(2, len(lines))
             self.assertIn("saved 1 of 1", lines[1])
 
+    def test_add_recommended_binding(self):
+        module = load("monolith_archiver")
+        self.assertIn(
+            'config.bind(",ma", "spawn --userscript monolith_archiver add")',
+            module.__doc__,
+        )
+
     def test_clone_start_notice_uses_ipc_immediately(self):
         module, spawn, _ = self.fake_monolith()
         with tempfile.TemporaryDirectory() as directory:
@@ -94,7 +101,7 @@ class MonolithArchiverTest(unittest.TestCase):
                 mock.patch.object(module, "qute_ipc", ipc),
             ):
                 self.assertEqual(
-                    0, module.main(["clone", "https://a.test", "--save-dir", directory])
+                    0, module.main(["add", "https://a.test", "--save-dir", directory])
                 )
             self.assertEqual(1, ipc.call_count)
             self.assertIn("Monolith: archiving 1 URL(s)", ipc.call_args.args[0])
@@ -427,7 +434,7 @@ class MonolithArchiverTest(unittest.TestCase):
                 self.assertEqual(
                     0,
                     module.main(
-                        ["clone", "--import-file", str(source), "--save-dir", str(root)]
+                        ["add", "--import-file", str(source), "--save-dir", str(root)]
                     ),
                 )
                 with mock.patch.object(
@@ -436,7 +443,7 @@ class MonolithArchiverTest(unittest.TestCase):
                     self.assertEqual(
                         0,
                         module.main(
-                            ["clone", "--from-clipboard", "--save-dir", str(root)]
+                            ["add", "--from-clipboard", "--save-dir", str(root)]
                         ),
                     )
             self.assertEqual(3, len(module.archive_items(root)))
