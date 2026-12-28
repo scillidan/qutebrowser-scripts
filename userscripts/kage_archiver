@@ -8,26 +8,26 @@
 """Clone and read offline pages with kage from qutebrowser.
 
 Config (recommended):
-    config.bind(",kc", "spawn --userscript kage_archiver clone")
+    config.bind(",ka", "spawn --userscript kage_archiver add")
     config.bind(",kl", "spawn --userscript kage_archiver list")
     config.bind(",kw", "spawn --userscript kage_archiver webui")
 
 Commands:
-    :spawn --userscript kage_archiver clone [URL] [--clone-as SITE_NAME] [--save-dir DIRECTORY]
-    :spawn --userscript kage_archiver clone --import-file FILE [--save-dir DIRECTORY]
-    :spawn --userscript kage_archiver clone --from-clipboard [--save-dir DIRECTORY]
+    :spawn --userscript kage_archiver add [URL] [--clone-as SITE_NAME] [--save-dir DIRECTORY]
+    :spawn --userscript kage_archiver add --import-file FILE [--save-dir DIRECTORY]
+    :spawn --userscript kage_archiver add --from-clipboard [--save-dir DIRECTORY]
     :spawn --userscript kage_archiver list [--save-dir DIRECTORY]
     :spawn --userscript kage_archiver webui [--save-dir DIRECTORY]
 
 Notes:
-    clone uses QUTE_URL when URL is omitted. Mirrors are stored in
+    add uses QUTE_URL when URL is omitted. Mirrors are stored in
     <save-dir>/<site-name>, defaulting to QUTE_DOWNLOAD_DIR/kage_archiver/<host>
     (falling back to the legacy kage_webui root if only it exists);
     --save-dir overrides that root. --clone-as chooses a different directory
     name. --import-file and --from-clipboard read URLs one per line and clone
     them sequentially. list prints site name and title.
 
-    webui opens a loopback-only UI with Clone and Clone As controls. The
+    webui opens a loopback-only UI with Archive and Archive As controls. The
     Archived list shows site name, title, date, Update, and Remove. Site names
     open the mirror directory; titles open the cloned page. Selecting a mirror
     starts kage serve in a preview tab. Closing the last WebUI/preview tab or
@@ -937,13 +937,20 @@ UI_HTML = r"""<!DOCTYPE html>
 <title>Kage Archiver</title><link rel="icon" href="data:,"><style>
 :root { color-scheme: light; --bg: #fff; --text: #222; --muted: #888;
        --act: #999; --green: #007a4d; --red: #b42318; --border: #ddd;
-       --sb-track: #eee; --sb-thumb: #222; scrollbar-color: var(--sb-thumb) var(--sb-track); scrollbar-width: thin; }
+       --sb-track: #eee; --sb-tick: #0000001a; --sb-thumb: var(--text);
+       --sb-accent: #3b5cf6; scrollbar-color: var(--sb-thumb) var(--sb-track); scrollbar-width: thin; }
 :root[data-theme="dark"] { color-scheme: dark; --bg: #000; --text: #ddd;
   --muted: #999; --act: #999; --green: #4ade80; --red: #ff8585; --border: #333;
-  --sb-track: #222; --sb-thumb: #888; }
-::-webkit-scrollbar { width: 8px; height: 8px; }
-::-webkit-scrollbar-track { background: var(--sb-track); }
-::-webkit-scrollbar-thumb { background: var(--sb-thumb); }
+  --sb-track: #242424; --sb-tick: #ffffff1a; --sb-accent: #6b8fff; }
+::-webkit-scrollbar { width: 7px; height: 7px; }
+::-webkit-scrollbar-track { background: linear-gradient(0deg,
+  transparent calc(20% - .5px), var(--sb-tick) calc(20% - .5px) calc(20% + .5px),
+  transparent calc(20% + .5px) calc(40% - .5px), var(--sb-tick) calc(40% - .5px) calc(40% + .5px),
+  transparent calc(40% + .5px) calc(60% - .5px), var(--sb-tick) calc(60% - .5px) calc(60% + .5px),
+  transparent calc(60% + .5px) calc(80% - .5px), var(--sb-tick) calc(80% - .5px) calc(80% + .5px),
+  transparent calc(80% + .5px)), var(--sb-track); }
+::-webkit-scrollbar-thumb { background: var(--sb-thumb); border-radius: 0; }
+::-webkit-scrollbar-thumb:hover, ::-webkit-scrollbar-thumb:active { background: var(--sb-accent); }
 html { background: var(--bg); }
 html, body { height: 100%; }
 body { font-family: Consolas,'DejaVu Sans Mono','Liberation Mono',monospace;
@@ -970,8 +977,9 @@ button:hover { color: var(--green); } button:disabled { opacity: .4; }
 .head-actions { display: flex; gap: 16px; }
 .error { color: var(--red); }
 #activity { flex: none; height: 7em; box-sizing: border-box; overflow-y: auto;
-  white-space: pre-wrap; overflow-wrap: anywhere; padding: 0;
+  scrollbar-width: none; white-space: pre-wrap; overflow-wrap: anywhere; padding: 0;
   color: var(--muted); font-size: .85rem; line-height: 1.4; }
+#activity::-webkit-scrollbar { display: none; }
 #activity .error { color: var(--red); }
 #activity:focus-visible { outline: 1px solid var(--text); outline-offset: -1px; }
 #archive-section { display: flex; flex-direction: column; flex: 1; min-height: 0; }
@@ -1005,8 +1013,8 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--green); outline
 <div class="head"><h1>Kage Archiver</h1><div class="head-actions"><button id="toggle" type="button" title="Switch to day/night">[Light]</button><button id="close" type="button" title="Stop the service and close this tab">[Close]</button></div></div>
 <div id="save-dir" class="path"></div>
 <form id="clone-form"><textarea id="url" rows="2" required placeholder="https://example.com" aria-label="URLs to clone; Enter clones, Shift+Enter inserts a newline" spellcheck="false"></textarea>
-<div class="clone-actions"><button type="submit">[Clone]</button>
-<button id="clone-as" type="button">[Clone As]</button></div></form>
+<div class="clone-actions"><button type="submit">[Archive]</button>
+<button id="clone-as" type="button">[Archive As]</button></div></form>
 <div id="activity" role="log" aria-label="Clone log" tabindex="0"></div>
 <section id="archive-section"><div class="head"><h2>Archived</h2></div>
 <div class="meta"><span id="count" class="count"></span><span class="head-actions"><button id="update-all" type="button">Update All</button><button id="clear" type="button">Clear</button></span></div>
@@ -1015,7 +1023,8 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--green); outline
 const TOKEN=__TOKEN__, $=id=>document.getElementById(id);
 let state={pages:[],jobs:[],active:false,save_dir:''},offline=false,stopping=false,booted=false;
 const seenJobs=new Map();
-function logLine(text,failed=false){const box=$('activity'),line=document.createElement('div');line.textContent=text;if(failed)line.className='error';box.appendChild(line);while(box.childNodes.length>500)box.removeChild(box.firstChild);box.scrollTop=box.scrollHeight}
+function logLine(text,failed=false){const box=$('activity'),stick=box.scrollHeight-box.scrollTop-box.clientHeight<24,line=document.createElement('div');line.textContent=text;if(failed)line.className='error';box.appendChild(line);while(box.childNodes.length>500)box.removeChild(box.firstChild);if(stick)box.scrollTop=box.scrollHeight}
+$('activity').onkeydown=e=>{if(e.key==='ArrowUp'||e.key==='ArrowDown'){e.preventDefault();$('activity').scrollBy(0,e.key==='ArrowUp'?-24:24)}};
 function logJobs(jobs){for(const j of jobs){const prev=seenJobs.get(j.id),key=j.status+'\n'+j.detail;if(!booted){seenJobs.set(j.id,key);continue}if(prev!==key){seenJobs.set(j.id,key);if(!prev||prev.split('\n')[0]!==j.status){logLine(`[${j.status}] ${j.url}`,j.status==='failed');if(j.status==='failed')logLine('  '+j.detail,true)}else if(j.status==='running')logLine(`  ${j.detail}`)}}}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function api(path,data={}){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Kage-Token':TOKEN},body:JSON.stringify(data)});const j=await r.json().catch(()=>({ok:false,error:'Invalid response'}));if(!r.ok||j.ok===false)throw new Error(j.error||r.statusText);return j}
@@ -1026,15 +1035,15 @@ function render(){
  $('count').textContent=state.pages.length+' item(s)';
  $('pages').innerHTML=state.pages.map(item=>{const url='/preview?host='+encodeURIComponent(item.name)+'&token='+encodeURIComponent(TOKEN),entry=item.entry?'&entry='+encodeURIComponent(item.entry):'';return `<li><a class="site" href="${esc(url)}" target="_blank" rel="noopener" title="${esc(item.name)}">${esc(item.name)}</a><a class="title" href="${esc(url+entry)}" target="_blank" rel="noopener" title="${esc(item.url)}">${esc(item.title)}</a><span class="date" title="${esc(item.date)}">${esc(item.date)}</span><span class="row-actions"><button class="update-btn" data-host="${esc(item.name)}" data-entry="${esc(item.entry)}">Update</button><button class="act" data-host="${esc(item.name)}" data-entry="${esc(item.entry)}">Remove</button></span></li>`}).join('');
  logJobs(state.jobs);booted=true;
- $('empty').hidden=state.pages.length>0;$('clear').disabled=!state.pages.length||state.active;
+ $('empty').hidden=state.pages.length>0;$('update-all').disabled=$('clear').disabled=!state.pages.length||state.active;
  for(const b of document.querySelectorAll('#pages .act'))b.onclick=()=>removePage(b.dataset.host,b.dataset.entry);
  for(const b of document.querySelectorAll('#pages .update-btn'))b.onclick=()=>updatePage(b.dataset.host,b.dataset.entry);
 }
 async function refresh(){if(stopping)return;try{const r=await fetch('/api/state',{headers:{'X-Kage-Token':TOKEN}});state=await r.json();if(!r.ok)throw new Error(state.error);render()}catch(e){if(stopping)return;if(e instanceof TypeError)backendLost();else say(e.message,true)}}
-async function clone(text,name=null){const urls=text.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);if(!urls.length)return;if(name&&urls.length!==1)return say('Clone As accepts one URL',true);try{if(urls.length===1)await api('/api/clone',{url:urls[0],name});else await api('/api/batch',{text});$('url').value='';await refresh()}catch(e){say(e.message,true)}}
+async function clone(text,name=null){const urls=text.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);if(!urls.length)return;if(name&&urls.length!==1)return say('Archive As accepts one URL',true);try{if(urls.length===1)await api('/api/clone',{url:urls[0],name});else await api('/api/batch',{text});$('url').value='';await refresh()}catch(e){say(e.message,true)}}
 $('clone-form').onsubmit=e=>{e.preventDefault();clone($('url').value)};
 $('url').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('clone-form').requestSubmit()}};
-$('clone-as').onclick=()=>{const text=$('url').value,urls=text.split(/\r?\n/).filter(s=>s.trim());if(urls.length!==1)return say('Clone As accepts one URL',true);const url=urls[0].trim();let host='';try{host=new URL(url.includes('://')?url:'https://'+url).hostname}catch(e){}const name=prompt('Site name',host);if(name!==null)clone(url,name)};
+$('clone-as').onclick=()=>{const text=$('url').value,urls=text.split(/\r?\n/).filter(s=>s.trim());if(urls.length!==1)return say('Archive As accepts one URL',true);const url=urls[0].trim();let host='';try{host=new URL(url.includes('://')?url:'https://'+url).hostname}catch(e){}const name=prompt('Site name',host);if(name!==null)clone(url,name)};
 async function removePage(host,entry){try{await api('/api/remove',{host,entry});await refresh()}catch(e){say(e.message,true)}}
 async function updatePage(host,entry){try{await api('/api/update',{host,entry});await refresh()}catch(e){say(e.message,true)}}
 $('update-all').onclick=async()=>{try{await api('/api/update-all');await refresh()}catch(e){say(e.message,true)}};
@@ -1374,18 +1383,18 @@ def start_webui(root: Path) -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="kage_archiver")
     commands = parser.add_subparsers(dest="action", required=True)
-    clone_cmd = commands.add_parser("clone", help="clone a URL")
-    clone_cmd.add_argument("url", nargs="?", help="defaults to QUTE_URL")
-    clone_cmd.add_argument("--save-dir", metavar="DIRECTORY")
-    clone_cmd.add_argument("--clone-as", metavar="SITE_NAME")
-    source = clone_cmd.add_mutually_exclusive_group()
+    add_cmd = commands.add_parser("add", help="archive a URL")
+    add_cmd.add_argument("url", nargs="?", help="defaults to QUTE_URL")
+    add_cmd.add_argument("--save-dir", metavar="DIRECTORY")
+    add_cmd.add_argument("--clone-as", metavar="SITE_NAME")
+    source = add_cmd.add_mutually_exclusive_group()
     source.add_argument("--import-file", metavar="FILE")
     source.add_argument("--from-clipboard", action="store_true")
     for action in ("list", "webui"):
         command = commands.add_parser(action)
         command.add_argument("--save-dir", metavar="DIRECTORY")
     args = parser.parse_args(argv)
-    if args.action == "clone":
+    if args.action == "add":
         batch = args.import_file or args.from_clipboard
         if args.url and batch:
             parser.error("URL cannot be combined with a batch source")

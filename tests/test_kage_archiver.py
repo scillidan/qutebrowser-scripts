@@ -63,7 +63,7 @@ class KageArchiverTest(unittest.TestCase):
                 ) as run,
                 mock.patch.object(module, "qute_ipc", return_value=False),
             ):
-                result = module.main(["clone", "https://example.com"])
+                result = module.main(["add", "https://example.com"])
             expected = Path(directory).resolve() / "kage_archiver"
             run.assert_called_once_with("https://example.com", expected, name=None)
             self.assertEqual(0, result)
@@ -74,10 +74,28 @@ class KageArchiverTest(unittest.TestCase):
             self.assertIn(str(expected), result_message)
             self.assertNotIn("started", result_message.lower())
 
+    def test_add_archives_url(self):
+        module = load("kage_archiver")
+        with tempfile.TemporaryDirectory() as directory:
+            expected = Path(directory).resolve()
+            with (
+                mock.patch.object(
+                    module, "run_clone", return_value="example.com"
+                ) as run,
+                mock.patch.object(module, "info"),
+            ):
+                self.assertEqual(
+                    0,
+                    module.main(
+                        ["add", "https://example.com", "--save-dir", directory]
+                    ),
+                )
+            run.assert_called_once_with("https://example.com", expected, name=None)
+
     def test_clone_start_notice_runs_via_ipc_without_config_message_info(self):
         module = load("kage_archiver")
         self.assertIn(
-            'config.bind(",kc", "spawn --userscript kage_archiver clone")',
+            'config.bind(",ka", "spawn --userscript kage_archiver add")',
             module.__doc__,
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -91,7 +109,7 @@ class KageArchiverTest(unittest.TestCase):
                 mock.patch.object(module, "qute_ipc", ipc),
                 mock.patch.object(module, "run_clone", return_value="example.com"),
             ):
-                self.assertEqual(0, module.main(["clone", "https://example.com"]))
+                self.assertEqual(0, module.main(["add", "https://example.com"]))
             self.assertEqual(1, ipc.call_count)
             start_command = ipc.call_args.args[0]
             self.assertTrue(start_command.startswith("message-info "))
@@ -172,7 +190,7 @@ class KageArchiverTest(unittest.TestCase):
                 mock.patch.object(module, "info") as notify,
             ):
                 result = module.main(
-                    ["clone", "--from-clipboard", "--save-dir", directory]
+                    ["add", "--from-clipboard", "--save-dir", directory]
                 )
             self.assertEqual(0, result)
             self.assertEqual(2, clone.call_count)
@@ -222,7 +240,7 @@ class KageArchiverTest(unittest.TestCase):
                 mock.patch.object(module, "info"),
             ):
                 result = module.main(
-                    ["clone", "--import-file", str(source), "--save-dir", directory]
+                    ["add", "--import-file", str(source), "--save-dir", directory]
                 )
             self.assertEqual(0, result)
             self.assertEqual(2, clone.call_count)
@@ -377,17 +395,22 @@ class KageArchiverTest(unittest.TestCase):
                     page = response.read().decode("utf-8")
                 for control in (
                     "Archived",
-                    "Clone As",
+                    "Archive As",
                     "kage-archiver-dark",
                     'class="site"',
                     'class="title"',
                     '<textarea id="url" rows="2"',
-                    "[Clone As]",
-                    "[Clone]",
+                    "[Archive As]",
+                    "[Archive]",
                     "Shift+Enter",
                     "Update All</button>",
                     'class="date"',
                     "::-webkit-scrollbar-thumb",
+                    "::-webkit-scrollbar-thumb:hover",
+                    "#activity::-webkit-scrollbar",
+                    "scrollbar-width: none",
+                    "$('activity').onkeydown=",
+                    "$('update-all').disabled=",
                     "height: 7em",
                 ):
                     self.assertIn(control, page)
@@ -397,6 +420,7 @@ class KageArchiverTest(unittest.TestCase):
                 self.assertNotIn('id="import-file"', page)
                 self.assertNotIn('class="secondary"', page)
                 self.assertNotIn('id="status"', page)
+                self.assertNotIn("[Clone]", page)
                 self.assertNotIn("[Clear]", page)
                 self.assertNotIn('id="activity-section"', page)
                 self.assertNotIn("<h2>Status</h2>", page)
@@ -573,7 +597,7 @@ class KageArchiverTest(unittest.TestCase):
                 self.assertEqual(
                     0,
                     module.main(
-                        ["clone", "--import-file", str(source), "--save-dir", str(root)]
+                        ["add", "--import-file", str(source), "--save-dir", str(root)]
                     ),
                 )
                 with mock.patch.object(
@@ -584,7 +608,7 @@ class KageArchiverTest(unittest.TestCase):
                     self.assertEqual(
                         0,
                         module.main(
-                            ["clone", "--from-clipboard", "--save-dir", str(root)]
+                            ["add", "--from-clipboard", "--save-dir", str(root)]
                         ),
                     )
             self.assertEqual(4, len(module.App(root).items()))

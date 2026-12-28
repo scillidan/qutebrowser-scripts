@@ -9,7 +9,7 @@
 """Find RSS, Atom, and JSON feeds with feedsearch-crawler.
 
 Config (recommended):
-    config.bind(",rf", "spawn --userscript rss_feed_find")
+    config.bind(",rff", "spawn --userscript rss_feed_find")
 
 Commands:
     :spawn --userscript rss_feed_find
