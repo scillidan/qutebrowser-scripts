@@ -4,8 +4,6 @@ import "hk:/Builtins.pkl"
 fail_fast = false
 
 steps {
-  ["trailing-whitespace"] = Builtins.trailing_whitespace
-  ["newlines"] = Builtins.newlines
   ["merge-conflict"] = Builtins.check_merge_conflict
   ["large-files"] = Builtins.check_added_large_files
 
@@ -14,4 +12,7 @@ steps {
 
   ["eslint"] = Builtins.eslint
   ["oxfmt"] = (Builtins.oxfmt) { depends = "eslint" }
+
+  ["trailing-whitespace"] = Builtins.trailing_whitespace
+  ["newlines"] = Builtins.newlines
 }
