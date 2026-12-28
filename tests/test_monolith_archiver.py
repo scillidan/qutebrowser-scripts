@@ -83,12 +83,29 @@ class MonolithArchiverTest(unittest.TestCase):
             self.assertEqual(2, len(lines))
             self.assertIn("saved 1 of 1", lines[1])
 
-    def test_add_recommended_binding(self):
+    def test_add_command_and_recommended_binding(self):
         module = load("monolith_archiver")
         self.assertIn(
             'config.bind(",ma", "spawn --userscript monolith_archiver add")',
             module.__doc__,
         )
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                mock.patch.object(module, "clone_one", return_value=True) as clone,
+                mock.patch.object(module, "info"),
+            ):
+                self.assertEqual(
+                    0,
+                    module.main(
+                        ["add", "https://example.com", "--save-dir", directory]
+                    ),
+                )
+            clone.assert_called_once_with(
+                "https://example.com",
+                Path(directory).resolve(),
+                name=None,
+                insecure=False,
+            )
 
     def test_clone_start_notice_uses_ipc_immediately(self):
         module, spawn, _ = self.fake_monolith()
@@ -259,6 +276,13 @@ class MonolithArchiverTest(unittest.TestCase):
                 self.assertIn("Monolith Archiver", page)
                 self.assertNotIn("__TOKEN__", page)
                 self.assertIn('id="close"', page)
+                self.assertIn("::-webkit-scrollbar-thumb:hover", page)
+                self.assertIn("$('update-all').disabled=", page)
+                self.assertIn("[Archive]", page)
+                self.assertIn("[Archive As]", page)
+                self.assertIn("#activity::-webkit-scrollbar", page)
+                self.assertIn("scrollbar-width: none", page)
+                self.assertIn("$('activity').onkeydown=", page)
                 self.assertNotIn("/preview", page)
 
                 with urllib.request.urlopen(
