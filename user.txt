@@ -6,6 +6,7 @@ read_later
 rss_feed_find
 screenshot
 screenshot_full_page
+stream_link_find
 wappalyzer
 yank_select_as_markdown
 page-toc.js

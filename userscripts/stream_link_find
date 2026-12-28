@@ -1,0 +1,502 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["websocket-client>=1.8,<2"]
+# ///
+"""Find HLS (.m3u8) and DASH (.mpd) playlist manifests, not media segments.
+
+Config (recommended; CDP port is shared with image_catch):
+    c.qt.args.append("remote-debugging-port=9222")
+    config.bind(",slf", "spawn --userscript stream_link_find")
+
+Commands:
+    :spawn --userscript stream_link_find
+    :spawn --userscript stream_link_find --reload
+    :spawn --userscript stream_link_find --auto-save
+    :spawn --userscript stream_link_find --save-as
+    uv run --script userscripts/stream_link_find https://example.com
+
+Playlist URLs are printed and yanked in qutebrowser. With CDP enabled, network
+requests (including XHR/fetch playlists) and performance entries are captured,
+optionally after a page reload with --reload. Without CDP, only QUTE_HTML is
+scanned. --auto-save and --save-as fetch and save the playlist text files only
+(single playlist as .m3u8/.mpd, multiple as ZIP); media segments are never
+downloaded. Saving passes the page Referer and relevant request headers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import html as html_lib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+import zipfile
+from pathlib import Path
+from typing import Any
+
+APP = "Stream Link Find"
+USER_AGENT = "qutebrowser-stream-link-find/1.0"
+MAX_HTML = 16 * 1024 * 1024
+MAX_MANIFEST = 20 * 1024 * 1024
+ALLOWED_HEADERS = {
+    "accept",
+    "accept-language",
+    "authorization",
+    "cookie",
+    "origin",
+    "referer",
+    "user-agent",
+}
+MANIFEST_MIMES = {
+    "application/vnd.apple.mpegurl": "m3u8",
+    "application/x-mpegurl": "m3u8",
+    "application/mpegurl": "m3u8",
+    "audio/mpegurl": "m3u8",
+    "application/dash+xml": "mpd",
+}
+LOCAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+URL_RE = re.compile(
+    r"(?:https?:)?//[^\s\"'<>\\]+?\.(?:m3u8|mpd)(?:\?[^\s\"'<>\\]*)?", re.I
+)
+PAGE_SCAN_JS = r"""
+(() => ({
+  urls: performance.getEntriesByType('resource').map(e => e.name),
+  html: document.documentElement ? document.documentElement.outerHTML : '',
+  ua: navigator.userAgent,
+}))()
+"""
+
+
+def url_kind(url: str, mime: str = "") -> str | None:
+    mime_kind = MANIFEST_MIMES.get(mime.split(";", 1)[0].strip().lower())
+    if mime_kind:
+        return mime_kind
+    path = urllib.parse.urlparse(url).path.lower()
+    if path.endswith(".m3u8"):
+        return "m3u8"
+    if path.endswith(".mpd"):
+        return "mpd"
+    return None
+
+
+def clean_headers(headers: dict[str, Any] | None) -> dict[str, str]:
+    return {
+        str(key).lower(): str(value)
+        for key, value in (headers or {}).items()
+        if str(key).lower() in ALLOWED_HEADERS
+    }
+
+
+def scan_text(text: str) -> list[str]:
+    # JSON in scripts often escapes slashes and ampersands in manifest URLs.
+    text = html_lib.unescape(text.replace("\\/", "/").replace("\\u0026", "&"))
+    urls = []
+    for match in URL_RE.finditer(text):
+        url = match.group(0).rstrip(".,;)]}")
+        if url.startswith("//"):
+            url = "https:" + url
+        if url_kind(url):
+            urls.append(url)
+    return list(dict.fromkeys(urls))
+
+
+class Collector:
+    def __init__(self) -> None:
+        self.found: dict[str, dict[str, Any]] = {}
+        self.requests: dict[str, tuple[str, dict[str, str]]] = {}
+
+    def add(
+        self,
+        url: str,
+        kind: str | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        if not url.startswith(("http://", "https://")):
+            return
+        kind = kind or url_kind(url)
+        if not kind:
+            return
+        item = self.found.setdefault(url, {"url": url, "kind": kind, "headers": {}})
+        item["headers"].update(headers or {})
+
+    def handle(self, message: dict[str, Any]) -> None:
+        method = message.get("method")
+        params = message.get("params", {})
+        request_id = params.get("requestId", "")
+        if method == "Network.requestWillBeSent":
+            url = params.get("request", {}).get("url", "")
+            headers = clean_headers(params.get("request", {}).get("headers"))
+            self.requests[request_id] = (url, headers)
+            self.add(url, headers=headers)
+        elif method == "Network.requestWillBeSentExtraInfo":
+            url, headers = self.requests.get(request_id, ("", {}))
+            headers.update(clean_headers(params.get("headers")))
+            self.requests[request_id] = (url, headers)
+            if url in self.found:
+                self.found[url]["headers"].update(headers)
+        elif method == "Network.responseReceived":
+            response = params.get("response", {})
+            url = response.get("url", "")
+            headers = self.requests.get(request_id, ("", {}))[1]
+            self.add(
+                url, kind=url_kind(url, response.get("mimeType", "")), headers=headers
+            )
+
+
+class CDPError(RuntimeError):
+    pass
+
+
+class CDPClient:
+    def __init__(self, ws_url: str, on_event: Any) -> None:
+        import websocket
+
+        self.on_event = on_event
+        self.next_id = 0
+        try:
+            self.ws = websocket.create_connection(
+                ws_url, timeout=0.25, suppress_origin=True
+            )
+        except Exception as exc:
+            raise CDPError(f"Could not connect to the CDP WebSocket: {exc}") from exc
+
+    def call(
+        self, method: str, params: dict[str, Any] | None = None, timeout: float = 30
+    ) -> dict[str, Any]:
+        self.next_id += 1
+        call_id = self.next_id
+        self.ws.send(
+            json.dumps({"id": call_id, "method": method, "params": params or {}})
+        )
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            message = self.recv()
+            if message.get("id") == call_id:
+                if "error" in message:
+                    raise CDPError(str(message["error"]))
+                return message.get("result", {})
+            if "method" in message:
+                self.on_event(message)
+        raise CDPError(f"CDP call timed out: {method}")
+
+    def recv(self) -> dict[str, Any]:
+        try:
+            return json.loads(self.ws.recv())
+        except Exception as exc:
+            if exc.__class__.__name__ == "WebSocketTimeoutException":
+                return {}
+            raise CDPError(f"CDP receive failed: {exc}") from exc
+
+    def evaluate(self, expression: str) -> Any:
+        result = self.call(
+            "Runtime.evaluate", {"expression": expression, "returnByValue": True}
+        )
+        if result.get("exceptionDetails"):
+            raise CDPError("Page JavaScript evaluation failed")
+        return result.get("result", {}).get("value")
+
+    def pump(self, seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            message = self.recv()
+            if "method" in message:
+                self.on_event(message)
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self.ws.close()
+
+
+def same_page(a: str, b: str) -> bool:
+    def strip(url: str) -> str:
+        return urllib.parse.urldefrag(url or "")[0].rstrip("/")
+
+    return bool(strip(a)) and strip(a) == strip(b)
+
+
+def select_target(
+    targets: list[dict[str, Any]], page_url: str, title: str
+) -> dict[str, Any] | None:
+    exact = [t for t in targets if same_page(t.get("url", ""), page_url)]
+    if len(exact) == 1:
+        return exact[0]
+    titled = [t for t in targets if title and t.get("title") == title]
+    return titled[0] if len(titled) == 1 else None
+
+
+def scan_cdp(
+    page_url: str,
+    title: str,
+    port: int,
+    reload_page: bool,
+    wait: float,
+) -> tuple[Collector, dict[str, Any], str]:
+    collector = Collector()
+    with LOCAL_HTTP.open(f"http://127.0.0.1:{port}/json/list", timeout=3) as response:
+        targets = [
+            item
+            for item in json.loads(response.read().decode("utf-8"))
+            if item.get("type") == "page" and item.get("webSocketDebuggerUrl")
+        ]
+    target = select_target(targets, page_url, title)
+    if not target:
+        return collector, {}, "target tab not found via CDP"
+    client = CDPClient(target["webSocketDebuggerUrl"], collector.handle)
+    try:
+        client.call("Page.enable")
+        client.call("Network.enable")
+        if reload_page:
+            client.call("Page.reload", {"ignoreCache": False})
+        client.pump(wait)
+        value = client.evaluate(PAGE_SCAN_JS) or {}
+        for entry_url in value.get("urls", []):
+            collector.add(str(entry_url))
+        for found_url in scan_text(str(value.get("html", ""))):
+            collector.add(found_url)
+        return collector, value, ""
+    finally:
+        client.close()
+
+
+def qute_command(command: str) -> None:
+    fifo = os.environ.get("QUTE_FIFO")
+    if fifo:
+        with open(fifo, "a", encoding="utf-8") as handle:
+            handle.write(command.rstrip("\n") + "\n")
+
+
+def qute_message(message: str, error: bool = False) -> None:
+    qute_command(
+        ("message-error " if error else "message-info ")
+        + json.dumps(message, ensure_ascii=False)
+    )
+
+
+def yank_urls(urls: list[str]) -> None:
+    # shortcut: non-Windows multi-URL yanks stay single-line; extend when needed.
+    text = "\n".join(urls) if os.name == "nt" else " ".join(urls)
+    if len(urls) > 1 and os.name == "nt":
+        subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::InputEncoding=[Text.Encoding]::UTF8; "
+                "[Console]::In.ReadToEnd() | Set-Clipboard",
+            ],
+            input=text,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+    else:
+        qute_command("yank inline " + json.dumps(text, ensure_ascii=False))
+
+
+def request_headers(
+    item: dict[str, Any], user_agent: str, page_url: str
+) -> dict[str, str]:
+    headers = {key.title(): value for key, value in item["headers"].items()}
+    headers.setdefault("User-Agent", user_agent or USER_AGENT)
+    headers.setdefault("Referer", page_url)
+    headers.setdefault("Accept", "*/*")
+    return headers
+
+
+def fetch_manifest(
+    item: dict[str, Any], user_agent: str = "", page_url: str = ""
+) -> bytes:
+    request = urllib.request.Request(
+        item["url"], headers=request_headers(item, user_agent, page_url)
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        content = response.read(MAX_MANIFEST + 1)
+    if len(content) > MAX_MANIFEST:
+        raise ValueError("Playlist exceeds the 20 MiB limit")
+    head = content[:2048].decode("utf-8-sig", errors="replace").lstrip()
+    kind = item["kind"]
+    if kind == "m3u8" and head.startswith("#EXTM3U"):
+        return content
+    if kind == "mpd" and head.startswith("<") and re.search(r"<(?:\w+:)?MPD\b", head):
+        return content
+    raise ValueError(f"Response is not a valid {kind.upper()} playlist")
+
+
+def download_stem(value: str) -> str:
+    value = re.sub(r'[\x00-\x1f<>:"/\\|?*]+', "_", value).strip(" ._")
+    value = value[:80].rstrip(" ._") or "playlist"
+    if value.upper() in {"CON", "PRN", "AUX", "NUL"}:
+        value = "_" + value
+    return value
+
+
+def unused_path(path: Path) -> Path:
+    if not path.exists():
+        return path
+    for number in range(2, 10000):
+        other = path.with_name(f"{path.stem}-{number}{path.suffix}")
+        if not other.exists():
+            return other
+    raise RuntimeError("Could not generate a non-conflicting filename")
+
+
+def save_manifests(
+    downloaded: list[tuple[dict[str, Any], bytes]], page_title: str, save_dir: str
+) -> Path:
+    if not downloaded:
+        raise ValueError("No playlist content to save")
+    directory = Path(os.path.expandvars(save_dir)).expanduser().resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    stem = download_stem(page_title)
+    if len(downloaded) == 1:
+        (item, content) = downloaded[0]
+        output = unused_path(directory / f"{stem}.{item['kind']}")
+        output.write_bytes(content)
+        return output
+    output = unused_path(directory / f"{stem}.zip")
+    temporary = unused_path(output.with_suffix(".zip.part"))
+    try:
+        with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
+            for index, (item, content) in enumerate(downloaded, 1):
+                path_stem = Path(urllib.parse.urlparse(item["url"]).path).stem
+                name = f"{index:02d}-{download_stem(path_stem)}.{item['kind']}"
+                archive.writestr(name, content)
+        os.replace(temporary, output)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            temporary.unlink()
+    return output
+
+
+def find_streams(
+    page_url: str, title: str, args: argparse.Namespace
+) -> tuple[list[dict[str, Any]], str, str]:
+    port = int(os.environ.get("QUTE_CDP_PORT") or 9222)
+    cdp_error = ""
+    ua = ""
+    collector = Collector()
+    try:
+        collector, page_info, cdp_error = scan_cdp(
+            page_url, title, port, args.reload, args.wait
+        )
+        ua = str(page_info.get("ua") or "")
+    except Exception as exc:
+        cdp_error = str(exc)
+    if cdp_error:
+        html_path = os.environ.get("QUTE_HTML")
+        if html_path and Path(html_path).is_file():
+            text = Path(html_path).read_bytes()[:MAX_HTML].decode("utf-8", "replace")
+            for url in scan_text(text):
+                collector.add(url)
+    return list(collector.found.values()), cdp_error, ua
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Find HLS (.m3u8) and DASH (.mpd) playlists on the current page"
+    )
+    parser.add_argument("url", nargs="?", help="Page URL; defaults to QUTE_URL")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--auto-save", action="store_true", help="save playlists")
+    action.add_argument(
+        "--save-as", action="store_true", help="ask where to save with qutebrowser"
+    )
+    parser.add_argument(
+        "--save-dir",
+        metavar="DIRECTORY",
+        help="automatic save directory; defaults to QUTE_DOWNLOAD_DIR",
+    )
+    parser.add_argument(
+        "--reload",
+        action="store_true",
+        help="reload the tab via CDP to capture initial playlist requests",
+    )
+    parser.add_argument(
+        "--wait",
+        type=float,
+        default=5.0,
+        help="seconds to listen for network playlists (default: 5)",
+    )
+    args = parser.parse_args(argv)
+    if args.save_dir and not args.auto_save:
+        parser.error("--save-dir requires --auto-save")
+    if args.wait < 0:
+        parser.error("--wait must be non-negative")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    url = (
+        args.url or os.environ.get("QUTE_URL") or os.environ.get("QUTE_CURRENT_URL", "")
+    )
+    if not url:
+        qute_message(f"{APP}: no page URL available.", error=True)
+        print(f"{APP}: pass a URL or run inside qutebrowser.", file=sys.stderr)
+        return 2
+    if args.save_as and not os.environ.get("QUTE_FIFO"):
+        print(f"{APP}: --save-as requires qutebrowser.", file=sys.stderr)
+        return 2
+    title = os.environ.get("QUTE_TITLE") or url
+    qute_message(f"{APP}: searching for playlists...")
+    found, cdp_error, ua = find_streams(url, title, args)
+    user_agent = ua or os.environ.get("QUTE_USER_AGENT", "")
+    urls = [item["url"] for item in found]
+    for playlist_url in urls:
+        print(playlist_url)
+    if urls:
+        try:
+            yank_urls(urls)
+        except Exception as exc:
+            qute_message(f"{APP}: clipboard write failed: {exc}", error=True)
+            print(f"{APP}: clipboard write failed: {exc}", file=sys.stderr)
+            return 1
+
+    if (args.auto_save or args.save_as) and found:
+        downloaded: list[tuple[dict[str, Any], bytes]] = []
+        errors: list[str] = []
+        for item in found:
+            try:
+                downloaded.append((item, fetch_manifest(item, user_agent, url)))
+            except Exception as exc:
+                errors.append(f"{item['url']}: {exc}")
+        if downloaded:
+            save_dir = (
+                tempfile.mkdtemp(prefix="qutebrowser-stream-link-find-")
+                if args.save_as
+                else args.save_dir
+                or os.environ.get("QUTE_DOWNLOAD_DIR")
+                or str(Path.home() / "Downloads")
+            )
+            output = save_manifests(downloaded, title, save_dir)
+            if args.save_as:
+                qute_command("download " + output.as_uri())
+                qute_message(f"{APP}: choose where to save the playlists")
+            else:
+                print(f"Saved: {output}", file=sys.stderr)
+                qute_message(f"{APP}: saved {output}")
+        if errors:
+            qute_message(
+                f"{APP}: {len(errors)} playlist fetch(es) failed.", error=not downloaded
+            )
+        if not downloaded:
+            return 1
+    else:
+        detail = ""
+        if cdp_error and not urls:
+            detail = " (enable remote-debugging-port for network capture)"
+        qute_message(f"{APP}: found {len(urls)} playlist(s){detail}.", error=not urls)
+    return 0 if urls else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
