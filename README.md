@@ -1,5 +1,7 @@
 # qutebrowser-scripts
 
+Authors: DeepSeek-V4.1-Flash🧙, Kimi-K3.2-Flash🧙, Kimi-K3.1-Pro🧙, scillidan🤡
+
 ## Installation
 
 Declare extensionless userscript names or greasemonkey `<name>.js` files in `user.txt` (`#` comments and blank lines are ignored), then run:
@@ -21,8 +23,6 @@ config.bind(",wpz", "spawn --userscript wappalyzer")
 c.qt.args.append("remote-debugging-port=9222")
 config.bind(",slf", "spawn --userscript stream_link_find")
 ```
-
-`stream_link_find` only finds playlists (plus `--auto-save` / `--save-as` to save the `.m3u8`/`.mpd` text), never media segments. Use `--reload` to reload the page and capture playlists loaded on startup.
 
 ## Notes
 
